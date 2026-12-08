@@ -1,0 +1,7 @@
+// Ресурсы приложения OsKS laba6.
+// Программа создаёт интерфейс программно, поэтому здесь только иконки.
+
+#include "Resource.h"
+
+IDI_OSKSLABA6 ICON "OsKS laba6.ico"
+IDI_SMALL     ICON "small.ico"
