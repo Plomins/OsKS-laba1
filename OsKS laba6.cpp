@@ -118,17 +118,13 @@ constexpr int    TCP_SWAP_PROBABILITY = 20;   // Перепутывание се
 constexpr DWORD  TCP_RTO_MS = 1000;           // Таймер повторной передачи (мс)
 constexpr int    TCP_INITIAL_CWND = 1;        // Начальное окно Slow Start (1 MSS)
 constexpr int    TCP_SSTHRESH = 8;            // Порог Slow Start (8 MSS)
-constexpr int    TCP_MAX_CWND = 16;           // Верхняя граница cwnd (16 MSS)
-constexpr uint8_t TCP_ADVERTISED_WINDOW = 1;  // Рекламируемое окно приёма (1 MSS)
-constexpr int    TCP_MAX_CTRL_RETRIES = 12;   // Предел повторов управляющих сегментов
 constexpr DWORD  TCP_TIME_WAIT_MS = 1000;     // Длительность TIME_WAIT (мс)
 
 // Смещения полей TCP в массиве reserved[] структуры DataFrame.
-// reserved[0] = SN, reserved[1] = AN, reserved[2] = флаги, reserved[3] = окно.
+// reserved[0] = SN, reserved[1] = AN, reserved[2] = флаги.
 constexpr size_t RES_SN_OFFSET = 0;
 constexpr size_t RES_AN_OFFSET = 1;
 constexpr size_t RES_FLAGS_OFFSET = 2;
-constexpr size_t RES_WND_OFFSET = 3;
 
 // Флаги TCP (размещены побитно в одном байте, как в заголовке TCP).
 constexpr uint8_t TCP_FLAG_FIN = 0x01;
@@ -144,7 +140,7 @@ struct DataFrame {
     uint8_t data[DATA_BYTES_LEN];          // Поле данных + Padding (279 байт)
     uint8_t fcs[FCS_BYTES_LEN];            // Поле FCS (2 байта, 12 бит CRC)
     uint8_t reserved[RESERVED_BYTES_LEN];  // Зарезервированные байты (9 байт):
-                                            // [0] SN, [1] AN, [2] флаги TCP, [3] окно приёма
+                                            // [0] SN, [1] AN, [2] флаги TCP
 };
 #pragma pack(pop)
 
@@ -194,7 +190,6 @@ struct TcpRxFrame {
     uint8_t sn = 0;
     uint8_t an = 0;
     uint8_t flags = 0;
-    uint8_t wnd = 0;
     std::vector<uint8_t> data;
 };
 
@@ -205,7 +200,6 @@ struct TcpOutstanding {
     uint8_t  seqEnd = 0;   // Номер следующего ожидаемого байта (SN + len)
     bool     sent = false; // Был ли сегмент физически передан
     DWORD    lastTick = 0; // Время последней передачи/попытки
-    int      retries = 0;  // Число повторных передач
 };
 
 // Управляющий сегмент (SYN, SYN+ACK, FIN), ожидающий подтверждения.
@@ -215,7 +209,6 @@ struct TcpControlPending {
     uint8_t sn = 0;
     uint8_t an = 0;
     DWORD   lastTick = 0;
-    int     attempts = 0;
 };
 
 // ============================================================================
@@ -288,7 +281,6 @@ HANDLE hReadThread = NULL;
 // Номера и состояние соединения.
 TcpState g_tcpState = TcpState::LISTEN;
 uint8_t  g_tcpIss = 0;          // Начальный номер отправителя (случайный)
-uint8_t  g_tcpIrs = 0;          // Начальный номер получателя
 uint8_t  g_tcpRcvNxt = 0;       // Следующий ожидаемый номер приёма
 uint64_t g_tcpSndUnaOff = 0;    // Абсолютное смещение неподтверждённых данных
 uint64_t g_tcpSndNxtOff = 0;    // Абсолютное смещение следующих данных
@@ -304,7 +296,6 @@ PreparedFrame g_tcpHeldFrame;
 uint8_t  g_tcpHeldSn = 0;
 uint8_t  g_tcpHeldAn = 0;
 uint8_t  g_tcpHeldFlags = 0;
-uint8_t  g_tcpHeldWnd = 0;
 uint16_t g_tcpHeldLen = 0;
 uint64_t g_tcpHeldOff = 0;
 
@@ -314,7 +305,6 @@ bool     g_tcpCloseRequested = false;
 bool     g_tcpFinSent = false;
 uint8_t  g_tcpFinSeq = 0;
 DWORD    g_tcpTimeWaitTick = 0;
-DWORD    g_tcpLastInputTick = 0; // Время последнего ввода (для накопления сегмента)
 bool     g_tcpFlushNow = false;  // Принудительно отправить накопленное (Enter)
 
 bool g_portLocked = false;
@@ -354,7 +344,7 @@ void TcpStartConnect();
 void TcpRequestClose();
 void TcpResetProtocol(bool toListen);
 void UpdateTcpControlState();
-void AppendTcpSegmentInfo(uint8_t sn, uint8_t an, uint8_t flags, uint8_t wnd, uint16_t len);
+void AppendTcpSegmentInfo(uint8_t sn, uint8_t an, uint8_t flags);
 
 
 void AppendDebugLog(const  wstring& line) {
@@ -806,7 +796,6 @@ const wchar_t* TcpStateName(TcpState state) {
 void TcpResetProtocol(bool toListen) {
     g_tcpState = toListen ? TcpState::LISTEN : TcpState::CLOSED;
     g_tcpIss = TcpRandomByte();
-    g_tcpIrs = 0;
     g_tcpRcvNxt = 0;
     g_tcpSndUnaOff = 0;
     g_tcpSndNxtOff = 0;
@@ -830,7 +819,7 @@ void TcpResetProtocol(bool toListen) {
 
 // Формирование кадра TCP. Поля SN, AN и флаги размещаются в зарезервированных
 // байтах, поэтому общая структура и длина кадра (300 байт) не меняются.
-PreparedFrame BuildTcpFrame(uint8_t sn, uint8_t an, uint8_t flags, uint8_t wnd,
+PreparedFrame BuildTcpFrame(uint8_t sn, uint8_t an, uint8_t flags,
     const uint8_t* data, size_t len, uint16_t& outLen) {
     PreparedFrame pf;
 
@@ -851,12 +840,11 @@ PreparedFrame BuildTcpFrame(uint8_t sn, uint8_t an, uint8_t flags, uint8_t wnd,
     pf.rawBody.push_back(pf.fcs0);
     pf.rawBody.push_back(pf.fcs1);
 
-    // Зарезервированные байты: SN, AN, флаги, окно, затем нули.
+    // Зарезервированные байты: SN, AN, флаги, затем нули.
     pf.rawBody.push_back(sn);
     pf.rawBody.push_back(an);
     pf.rawBody.push_back(flags);
-    pf.rawBody.push_back(wnd);
-    for (size_t i = 4; i < RESERVED_BYTES_LEN; ++i) {
+    for (size_t i = 3; i < RESERVED_BYTES_LEN; ++i) {
         pf.rawBody.push_back(0x00);
     }
 
@@ -875,15 +863,13 @@ PreparedFrame BuildTcpFrame(uint8_t sn, uint8_t an, uint8_t flags, uint8_t wnd,
 
 // Вывод информации о переданном TCP-сегменте в отдельное окно состояния.
 // Формат: field=value, значения — в hex с суффиксом 'h'.
-void AppendTcpSegmentInfo(uint8_t sn, uint8_t an, uint8_t flags, uint8_t wnd, uint16_t len) {
+void AppendTcpSegmentInfo(uint8_t sn, uint8_t an, uint8_t flags) {
     if (hRichTcp == NULL) return;
 
      wstringstream ss;
     ss << L"SN=" <<  uppercase <<  hex <<  setw(2) <<  setfill(L'0') << (int)sn << L"h,"
         << L"AN=" <<  setw(2) << (int)an << L"h,"
-        << L"FLAGS=" <<  setw(2) << (int)flags << L"h,"
-        << L"LEN=" <<  setw(4) << (int)len << L"h,"
-        << L"WND=" <<  setw(2) << (int)wnd << L"h ";
+        << L"FLAGS=" <<  setw(2) << (int)flags << L"h ";
 
     int textLen = GetWindowTextLengthW(hRichTcp);
     if (textLen > 200000) {
@@ -897,7 +883,7 @@ void AppendTcpSegmentInfo(uint8_t sn, uint8_t an, uint8_t flags, uint8_t wnd, ui
 
 // Физическая передача подготовленного TCP-кадра в COM-порт.
 bool SendTcpPreparedFrame(const PreparedFrame& pf, uint8_t sn, uint8_t an,
-    uint8_t flags, uint8_t wnd, uint16_t len) {
+    uint8_t flags, uint16_t len) {
     if (hSerial == INVALID_HANDLE_VALUE) return false;
 
      vector<uint8_t> fullPacket;
@@ -915,7 +901,7 @@ bool SendTcpPreparedFrame(const PreparedFrame& pf, uint8_t sn, uint8_t an,
     g_txCount += FRAME_TOTAL_LEN;
     g_frameCount++;
 
-    AppendTcpSegmentInfo(sn, an, flags, wnd, len);
+    AppendTcpSegmentInfo(sn, an, flags);
 
     // Структура последнего переданного кадра — отдельно от информации о TCP.
     SetWindowTextW(hRichStatus, L"");
@@ -943,9 +929,8 @@ SpdAction EmulateSpdNondeterminism(bool allowSwap = true) {
 // Отправка управляющего сегмента (SYN, SYN+ACK, ACK, FIN).
 // track == true означает, что сегмент нужно повторять по таймеру RTO.
 void TcpSendControl(uint8_t flags, uint8_t sn, uint8_t an, bool track) {
-    uint8_t wnd = TCP_ADVERTISED_WINDOW;
     uint16_t len = 0;
-    PreparedFrame pf = BuildTcpFrame(sn, an, flags, wnd, NULL, 0, len);
+    PreparedFrame pf = BuildTcpFrame(sn, an, flags, NULL, 0, len);
 
     SpdAction action = EmulateSpdNondeterminism(false);
     bool sent = false;
@@ -961,7 +946,7 @@ void TcpSendControl(uint8_t flags, uint8_t sn, uint8_t an, bool track) {
     else {
         // Для управляющего сегмента перепутывание не с чем выполнять,
         // поэтому действие Swap вырождается в обычную передачу.
-        sent = SendTcpPreparedFrame(pf, sn, an, flags, wnd, len);
+        sent = SendTcpPreparedFrame(pf, sn, an, flags, len);
     }
 
     if (track) {
@@ -970,7 +955,6 @@ void TcpSendControl(uint8_t flags, uint8_t sn, uint8_t an, bool track) {
         g_tcpCtrl.sn = sn;
         g_tcpCtrl.an = an;
         g_tcpCtrl.lastTick = GetTickCount();
-        g_tcpCtrl.attempts = 1;
         if (!sent) {
             AppendDebugLog(L"[TCP] Управляющий сегмент будет повторён по таймеру RTO.");
         }
@@ -1049,7 +1033,7 @@ bool TcpAckData(uint8_t an) {
         g_tcpCwnd =  min(g_tcpCwnd * 2, g_tcpSsthresh);
     }
     else {
-        g_tcpCwnd =  min(g_tcpCwnd + 1, TCP_MAX_CWND);
+        g_tcpCwnd += 1;
     }
 
      wstringstream ss;
@@ -1062,7 +1046,6 @@ bool TcpAckData(uint8_t an) {
 
 void TcpHandleSyn(const TcpRxFrame& f) {
     if (g_tcpState == TcpState::LISTEN || g_tcpState == TcpState::CLOSED) {
-        g_tcpIrs = f.sn;
         g_tcpRcvNxt = (uint8_t)(f.sn + 1);
         g_tcpIss = TcpRandomByte();
         g_tcpSndUnaOff = 0;
@@ -1082,7 +1065,6 @@ void TcpHandleSyn(const TcpRxFrame& f) {
         TcpSendControl(TCP_FLAG_SYN | TCP_FLAG_ACK, g_tcpIss, g_tcpRcvNxt, true);
     }
     else if (g_tcpState == TcpState::SYN_SENT) {
-        g_tcpIrs = f.sn;
         g_tcpRcvNxt = (uint8_t)(f.sn + 1);
         if ((f.flags & TCP_FLAG_ACK) != 0) {
             // Обычный SYN+ACK: состояние изменит обработчик ACK.
@@ -1319,22 +1301,15 @@ void TcpProcess() {
 
     // 3. Повтор управляющего сегмента (SYN, SYN+ACK, FIN).
     if (g_tcpCtrl.active && now - g_tcpCtrl.lastTick >= TCP_RTO_MS) {
-        if (g_tcpCtrl.attempts >= TCP_MAX_CTRL_RETRIES) {
-            AppendDebugLog(L"[TCP] Превышено число повторов управляющего сегмента. Сброс.");
-            TcpResetProtocol(true);
-            return;
-        }
-        ++g_tcpCtrl.attempts;
         g_tcpCtrl.lastTick = now;
         g_tcpRetransmitCount++;
 
-        uint8_t wnd = TCP_ADVERTISED_WINDOW;
         uint8_t ctrlAn = g_tcpCtrl.an;
         // Для FIN поле AN должно отражать текущий ожидаемый номер приёма.
         if ((g_tcpCtrl.flags & TCP_FLAG_FIN) != 0) ctrlAn = g_tcpRcvNxt;
         uint16_t len = 0;
         PreparedFrame pf = BuildTcpFrame(g_tcpCtrl.sn, ctrlAn,
-            g_tcpCtrl.flags, wnd, NULL, 0, len);
+            g_tcpCtrl.flags, NULL, 0, len);
         SpdAction action = EmulateSpdNondeterminism(false);
         if (action == SpdAction::Lose) {
             g_tcpLossCount++;
@@ -1342,7 +1317,7 @@ void TcpProcess() {
         }
         else {
             SendTcpPreparedFrame(pf, g_tcpCtrl.sn, ctrlAn,
-                g_tcpCtrl.flags, wnd, len);
+                g_tcpCtrl.flags, len);
         }
     }
 
@@ -1362,8 +1337,7 @@ void TcpProcess() {
                 uint16_t actualLen = 0;
                 uint8_t sn = TcpSeqForOffset(first.offset);
                 PreparedFrame pf = BuildTcpFrame(sn, g_tcpRcvNxt,
-                    TCP_FLAG_ACK, TCP_ADVERTISED_WINDOW,
-                    &g_tcpTxBuffer[index], len, actualLen);
+                    TCP_FLAG_ACK, &g_tcpTxBuffer[index], len, actualLen);
 
                 SpdAction action = EmulateSpdNondeterminism(false);
                 if (action == SpdAction::Lose) {
@@ -1372,19 +1346,12 @@ void TcpProcess() {
                 }
                 else {
                     SendTcpPreparedFrame(pf, sn, g_tcpRcvNxt,
-                        TCP_FLAG_ACK, TCP_ADVERTISED_WINDOW, actualLen);
+                        TCP_FLAG_ACK, actualLen);
                 }
 
                 first.lastTick = now;
                 first.sent = true;
                 g_tcpRetransmitCount++;
-
-                if (++first.retries > 20) {
-                    AppendDebugLog(L"[TCP] Превышено число повторов данных. Сброс соединения.");
-                    TcpResetProtocol(true);
-                    g_tcpTxBuffer.clear();
-                    return;
-                }
 
                 AppendDebugLog(L"[TCP] Тайм-аут RTO: cwnd сброшен в 1 MSS.");
             }
@@ -1397,7 +1364,7 @@ void TcpProcess() {
     // 5. Отправка сегмента, отложенного из-за перепутывания в канале.
     if (g_tcpHeldValid) {
         if (SendTcpPreparedFrame(g_tcpHeldFrame, g_tcpHeldSn, g_tcpHeldAn,
-            g_tcpHeldFlags, g_tcpHeldWnd, g_tcpHeldLen)) {
+            g_tcpHeldFlags, g_tcpHeldLen)) {
             for (auto& item : g_tcpOutstanding) {
                 if (item.offset == g_tcpHeldOff) {
                     item.sent = true;
@@ -1418,18 +1385,16 @@ void TcpProcess() {
         g_tcpSndNxtOff < g_tcpSndUnaOff + g_tcpTxBuffer.size() &&
         (g_tcpFlushNow ||
          g_tcpTxBuffer.size() >= DATA_BYTES_LEN ||
-         g_tcpCloseRequested ||
-         GetTickCount() - g_tcpLastInputTick >= 400)) {
+         g_tcpCloseRequested)) {
 
         size_t index = (size_t)(g_tcpSndNxtOff - g_tcpSndUnaOff);
         size_t len = TcpChooseSegmentLen(g_tcpTxBuffer.size() - index);
         uint64_t offset = g_tcpSndNxtOff;
         uint8_t sn = TcpSeqForOffset(offset);
         uint8_t an = g_tcpRcvNxt;
-        uint8_t wnd = TCP_ADVERTISED_WINDOW;
 
         uint16_t actualLen = 0;
-        PreparedFrame pf = BuildTcpFrame(sn, an, TCP_FLAG_ACK, wnd,
+        PreparedFrame pf = BuildTcpFrame(sn, an, TCP_FLAG_ACK,
             &g_tcpTxBuffer[index], len, actualLen);
 
         SpdAction action = EmulateSpdNondeterminism();
@@ -1451,16 +1416,15 @@ void TcpProcess() {
             size_t len2 = TcpChooseSegmentLen(g_tcpTxBuffer.size() - index2);
             uint16_t actualLen2 = 0;
             PreparedFrame pf2 = BuildTcpFrame(TcpSeqForOffset(offset + len),
-                an, TCP_FLAG_ACK, wnd, &g_tcpTxBuffer[index2], len2, actualLen2);
+                an, TCP_FLAG_ACK, &g_tcpTxBuffer[index2], len2, actualLen2);
 
             SendTcpPreparedFrame(pf2, TcpSeqForOffset(offset + len),
-                an, TCP_FLAG_ACK, wnd, actualLen2);
+                an, TCP_FLAG_ACK, actualLen2);
 
             g_tcpHeldFrame = pf;
             g_tcpHeldSn = sn;
             g_tcpHeldAn = an;
             g_tcpHeldFlags = TCP_FLAG_ACK;
-            g_tcpHeldWnd = wnd;
             g_tcpHeldLen = actualLen;
             g_tcpHeldOff = offset;
             g_tcpHeldValid = true;
@@ -1475,7 +1439,7 @@ void TcpProcess() {
             AppendDebugLog(L"[TCP SPD] Перепутаны два сегмента (20%).");
         }
         else {
-            SendTcpPreparedFrame(pf, sn, an, TCP_FLAG_ACK, wnd, actualLen);
+            SendTcpPreparedFrame(pf, sn, an, TCP_FLAG_ACK, actualLen);
             TcpAddOutstanding(offset, (uint16_t)len,
                 TcpSeqForOffset(offset + len), true);
             g_tcpSndNxtOff += len;
@@ -1521,18 +1485,11 @@ void TcpRequestClose() {
     if (!g_bTcpEnabled.load()) return;
 
     if (g_tcpState == TcpState::ESTABLISHED) {
-        if (g_tcpCloseRequested) {
-            AppendDebugLog(L"[TCP] Повторное закрытие: принудительный сброс соединения.");
-            TcpResetProtocol(true);
-            g_tcpTxBuffer.clear();
-        }
-        else {
-            g_tcpCloseRequested = true;
-            AppendDebugLog(L"[TCP] Запрошено закрытие соединения (дождитесь отправки данных).");
-        }
+        g_tcpCloseRequested = true;
+        AppendDebugLog(L"[TCP] Запрошено закрытие соединения.");
     }
     else {
-        AppendDebugLog(L"[TCP] Принудительный сброс соединения.");
+        AppendDebugLog(L"[TCP] Соединение сброшено.");
         TcpResetProtocol(true);
     }
 }
@@ -1759,7 +1716,6 @@ DWORD WINAPI SerialReadThread(LPVOID lpParam) {
                             frame.sn = rawBody[281 + 2 + RES_SN_OFFSET];
                             frame.an = rawBody[281 + 2 + RES_AN_OFFSET];
                             frame.flags = rawBody[281 + 2 + RES_FLAGS_OFFSET];
-                            frame.wnd = rawBody[281 + 2 + RES_WND_OFFSET];
                             frame.data = dataField;
                             {
                                  lock_guard< mutex> lock(g_tcpRxMutex);
@@ -2147,7 +2103,6 @@ void CheckAndAutoSend(HWND hWnd) {
         WideCharToMultiByte(CP_ACP, 0, pUnsent, unsentWLen, &bytes[0], bLen, NULL, NULL);
 
         g_tcpTxBuffer.insert(g_tcpTxBuffer.end(), bytes.begin(), bytes.end());
-        g_tcpLastInputTick = GetTickCount();
         g_unsentStartPos = totalLen;
         return;
     }
@@ -2319,7 +2274,7 @@ LRESULT CALLBACK WndProcMain(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         SendMessageW(hBtnDisconnect, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         hStaticHint = CreateWindowW(L"STATIC",
-            L"TCP: выберите COM-порт и установите соединение.\nБез TCP доступны эмуляции ошибок и CSMA/CD (ЛР №3–4).",
+            L"TCP: выберите COM-порт и установите соединение.\nEnter — отправить. Без TCP — эмуляции ЛР №3–4.",
             WS_CHILD | WS_VISIBLE,
             0, 0, 0, 0, hWnd, NULL, NULL, NULL);
         SendMessageW(hStaticHint, WM_SETFONT, (WPARAM)hFont, TRUE);
@@ -2334,7 +2289,7 @@ LRESULT CALLBACK WndProcMain(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         SendMessageW(hStaticStatus, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         hStaticTcpHint = CreateWindowW(L"STATIC",
-            L"Поля TCP-сегментов: SN, AN, FLAGS, LEN, WND (hex; сегменты разделены пробелами)",
+            L"Поля TCP-сегментов: SN, AN, FLAGS (hex; сегменты разделены пробелами)",
             WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hWnd, (HMENU)IDC_STATIC_TCP_HINT, NULL, NULL);
         SendMessageW(hStaticTcpHint, WM_SETFONT, (WPARAM)hFont, TRUE);
 
