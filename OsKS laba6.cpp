@@ -275,8 +275,7 @@ bool     g_tcpCloseRequested = false;
 bool     g_tcpFinSent = false;
 uint8_t  g_tcpFinSeq = 0;
 DWORD    g_tcpTimeWaitTick = 0;
-DWORD    g_tcpLastInputTick = 0; // Время последнего ввода (накопление сегмента)
-bool     g_tcpFlushNow = false;  // Отправить накопленное по Enter/вставке
+bool     g_tcpTailMode = false;  // Начата отправка пачки: досылаем остаток очереди
 
 bool g_portLocked = false;
 int  g_unsentStartPos = 0;
@@ -605,7 +604,7 @@ void TcpResetProtocol(bool toListen) {
     g_tcpFinSent = false;
     g_tcpFinSeq = 0;
     g_tcpTimeWaitTick = 0;
-    g_tcpFlushNow = false;
+    g_tcpTailMode = false;
     {
         lock_guard<mutex> lock(g_tcpRxMutex);
         g_tcpRxQueue.clear();
@@ -818,6 +817,9 @@ bool TcpAckData(uint8_t an) {
     for (auto& item : g_tcpOutstanding) {
         item.lastTick = now;
     }
+    if (g_tcpTxBuffer.empty()) {
+        g_tcpTailMode = false;
+    }
 
     // Slow Start: размер сегмента удваивается на каждом новом ACK (до 127 Б).
     g_tcpCwnd = min(g_tcpCwnd * 2, (int)TCP_MAX_SEGMENT_DATA);
@@ -836,7 +838,7 @@ void TcpHandleSyn(const TcpRxFrame& f) {
         g_tcpCtrl = TcpControlPending();
         g_tcpCloseRequested = false;
         g_tcpFinSent = false;
-        g_tcpFlushNow = false;
+        g_tcpTailMode = false;
         g_tcpState = TcpState::SYN_RCVD;
         TcpSendControl(TCP_FLAG_SYN | TCP_FLAG_ACK, g_tcpIss, g_tcpRcvNxt, true);
     }
@@ -1103,10 +1105,9 @@ void TcpProcess() {
     size_t sentUnacked = (size_t)(g_tcpSndNxtOff - g_tcpSndUnaOff);
     size_t unsent = g_tcpTxBuffer.size() > sentUnacked
         ? g_tcpTxBuffer.size() - sentUnacked : 0;
-    bool canSend = g_tcpFlushNow ||
-        g_tcpCloseRequested ||
+    bool canSend = g_tcpCloseRequested ||
         unsent >= (size_t)g_tcpCwnd ||
-        TcpElapsed(GetTickCount(), g_tcpLastInputTick, 400);
+        (g_tcpTailMode && unsent > 0);
 
     if ((g_tcpState == TcpState::ESTABLISHED ||
             g_tcpState == TcpState::CLOSE_WAIT) &&
@@ -1130,6 +1131,7 @@ void TcpProcess() {
                 TcpSeqForOffset(offset + len), false);
             g_tcpSndNxtOff += len;
             g_tcpLossCount++;
+            g_tcpTailMode = true;
         }
         else if (action == SpdAction::Swap &&
             offset + len < g_tcpSndUnaOff + g_tcpTxBuffer.size()) {
@@ -1152,17 +1154,15 @@ void TcpProcess() {
 
             g_tcpSndNxtOff += len + len2;
             g_tcpSwapCount++;
+            g_tcpTailMode = true;
         }
         else {
             bool sent = SendTcpPreparedFrame(pf, sn, an, TCP_FLAG_ACK, actualLen);
             TcpAddOutstanding(offset, (uint16_t)len,
                 TcpSeqForOffset(offset + len), sent);
             g_tcpSndNxtOff += len;
+            g_tcpTailMode = true;
         }
-    }
-
-    if (g_tcpSndNxtOff >= g_tcpSndUnaOff + g_tcpTxBuffer.size()) {
-        g_tcpFlushNow = false;
     }
 
     // 6. Закрытие соединения по команде пользователя: FIN отправляется
@@ -1773,7 +1773,6 @@ void CheckAndAutoSend(HWND hWnd) {
         WideCharToMultiByte(CP_ACP, 0, pUnsent, unsentWLen, &bytes[0], bLen, NULL, NULL);
 
         g_tcpTxBuffer.insert(g_tcpTxBuffer.end(), bytes.begin(), bytes.end());
-        g_tcpLastInputTick = GetTickCount();
         g_unsentStartPos = totalLen;
         return;
     }
@@ -1832,7 +1831,6 @@ LRESULT CALLBACK EditSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lP
         int len = GetWindowTextLengthW(hWnd);
         SendMessageW(hWnd, EM_SETSEL, (WPARAM)len, (LPARAM)len);
         LRESULT res = CallWindowProc(origEditProc, hWnd, uMsg, wParam, lParam);
-        if (g_bTcpEnabled.load()) g_tcpFlushNow = true;
         CheckAndAutoSend(hWnd);
         return res;
     }
@@ -1848,10 +1846,6 @@ LRESULT CALLBACK EditSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lP
 
         if (wParam == VK_RETURN) {
             CallWindowProc(origEditProc, hWnd, uMsg, wParam, lParam);
-            if (g_bTcpEnabled.load()) {
-                g_tcpFlushNow = true;
-                CheckAndAutoSend(hWnd);
-            }
             return 0;
         }
 
@@ -1944,8 +1938,7 @@ LRESULT CALLBACK WndProcMain(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             0, 0, 0, 0, hWnd, (HMENU)IDC_BTN_DISCONNECT, NULL, NULL);
         SendMessageW(hBtnDisconnect, WM_SETFONT, (WPARAM)hFont, TRUE);
 
-        hStaticHint = CreateWindowW(L"STATIC",
-            L"TCP: выберите COM-порт и установите соединение.\nEnter — отправить. Без TCP — эмуляции ЛР №3–4.",
+        hStaticHint = CreateWindowW(L"STATIC", L"",
             WS_CHILD | WS_VISIBLE,
             0, 0, 0, 0, hWnd, NULL, NULL, NULL);
         SendMessageW(hStaticHint, WM_SETFONT, (WPARAM)hFont, TRUE);
