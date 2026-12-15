@@ -44,6 +44,7 @@ using namespace std;
 #define IDC_BTN_CONNECT      111
 #define IDC_BTN_DISCONNECT   112
 #define IDC_RICH_TCP         113
+#define IDC_STATIC_TCP_HINT  114
 
 #define IDT_STATUS_TIMER     201
 #define IDT_TCP_TIMER        202
@@ -215,6 +216,7 @@ HWND hCheckTcp = NULL;
 HWND hCheckSpd = NULL;
 HWND hBtnConnect = NULL;
 HWND hBtnDisconnect = NULL;
+HWND hStaticTcpHint = NULL;
 HWND hRichTcp = NULL;
 HWND hStaticHint = NULL;
 HWND hStaticStatus = NULL;
@@ -1151,7 +1153,6 @@ void TcpProcess() {
         g_tcpOutstanding.empty() &&
         g_tcpSndNxtOff >= g_tcpSndUnaOff + g_tcpTxBuffer.size()) {
         TcpSendFin();
-        g_tcpCloseRequested = false;
         g_tcpState = (g_tcpState == TcpState::CLOSE_WAIT)
             ? TcpState::LAST_ACK : TcpState::FIN_WAIT_1;
     }
@@ -1194,11 +1195,11 @@ void UpdateTcpControlState() {
     bool tcp = g_bTcpEnabled.load();
 
     EnableWindow(hCheckTcp, TRUE);
-    EnableWindow(hBtnConnect, tcp ? TRUE : FALSE);
-    EnableWindow(hBtnDisconnect, tcp ? TRUE : FALSE);
     EnableWindow(hCheckSpd, tcp ? TRUE : FALSE);
     EnableWindow(hCheckError, tcp ? FALSE : TRUE);
     EnableWindow(hCheckCsma, tcp ? FALSE : TRUE);
+    EnableWindow(hBtnConnect, tcp ? TRUE : FALSE);
+    EnableWindow(hBtnDisconnect, tcp ? TRUE : FALSE);
 
     if (tcp) {
         SendMessageW(hCheckSpd, BM_SETCHECK, BST_CHECKED, 0);
@@ -1923,13 +1924,18 @@ LRESULT CALLBACK WndProcMain(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             0, 0, 0, 0, hWnd, NULL, NULL, NULL);
         SendMessageW(hStaticHint, WM_SETFONT, (WPARAM)hFont, TRUE);
 
-        hGroupStatus = CreateWindowW(L"BUTTON", L"2. Окно состояния (Кадры, коллизии и статистика)",
+        hGroupStatus = CreateWindowW(L"BUTTON", L"2. Окно состояния (TCP-соединение и структура кадра)",
             WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 0, 0, 0, 0, hWnd, NULL, NULL, NULL);
         SendMessageW(hGroupStatus, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         hStaticStatus = CreateWindowW(L"STATIC", L"Статус: Выберите COM-порт в окне управления...",
             WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hWnd, (HMENU)IDC_STATIC_STATUS, NULL, NULL);
         SendMessageW(hStaticStatus, WM_SETFONT, (WPARAM)hFont, TRUE);
+
+        hStaticTcpHint = CreateWindowW(L"STATIC",
+            L"Поля TCP-сегментов: SN, AN, SYN, ACK, FIN (hex; сегменты разделены пробелами)",
+            WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hWnd, (HMENU)IDC_STATIC_TCP_HINT, NULL, NULL);
+        SendMessageW(hStaticTcpHint, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         hRichTcp = CreateWindowExW(WS_EX_CLIENTEDGE, L"RichEdit20W", L"",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
@@ -1991,13 +1997,14 @@ LRESULT CALLBACK WndProcMain(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             MoveWindow(hCheckSpd, margin + 12, margin + 69, colW - 24, 18, TRUE);
             MoveWindow(hCheckError, margin + 12, margin + 88, colW - 24, 18, TRUE);
             MoveWindow(hCheckCsma, margin + 12, margin + 107, colW - 24, 18, TRUE);
-            MoveWindow(hBtnConnect, margin + 12, margin + 130, 150, 22, TRUE);
-            MoveWindow(hBtnDisconnect, margin + 174, margin + 130, 150, 22, TRUE);
-            MoveWindow(hStaticHint, margin + 12, margin + 155, colW - 24, 20, TRUE);
+            MoveWindow(hBtnConnect, margin + 12, margin + 128, 150, 22, TRUE);
+            MoveWindow(hBtnDisconnect, margin + 174, margin + 128, 150, 22, TRUE);
+            MoveWindow(hStaticHint, margin + 12, margin + 153, colW - 24, 26, TRUE);
 
             MoveWindow(hGroupStatus, margin + colW + gap, margin, colW, topH, TRUE);
             MoveWindow(hStaticStatus, margin + colW + gap + 12, margin + 20, colW - 24, 18, TRUE);
-            MoveWindow(hRichTcp, margin + colW + gap + 10, margin + 42, colW - 20, 56, TRUE);
+            MoveWindow(hStaticTcpHint, margin + colW + gap + 12, margin + 39, colW - 24, 16, TRUE);
+            MoveWindow(hRichTcp, margin + colW + gap + 10, margin + 56, colW - 20, 44, TRUE);
             MoveWindow(hRichStatus, margin + colW + gap + 10, margin + 102, colW - 20, topH - 112, TRUE);
 
             MoveWindow(hGroupInput, margin, margin + topH + gap, colW, botH, TRUE);
@@ -2063,11 +2070,11 @@ LRESULT CALLBACK WndProcMain(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 TcpResetProtocol(false);
                 g_tcpTxBuffer.clear();
             }
-            g_bTcpEnabled = newTcp;
-            UpdateTcpControlState();
-            if (newTcp) {
+            else {
                 TcpResetProtocol(true);
             }
+            g_bTcpEnabled = newTcp;
+            UpdateTcpControlState();
             SetFocus(hEditInput);
         }
         else if (wmId == IDC_CHECK_SPD && wmEvent == BN_CLICKED) {
