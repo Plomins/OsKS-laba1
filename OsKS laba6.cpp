@@ -91,25 +91,24 @@ constexpr int   BURST_LIMIT_FRAMES = 3;
 // (ЛР №6, ВАРИАНТ 3)
 // 1. Потеря одного случайного сегмента: 30%.
 // 2. Перепутывание двух случайных сегментов: 20%.
-// 3. Дополнение варианта 3: Slow Start — cwnd начинается с 1 MSS и
-//    удваивается на каждом новом ACK; по тайм-ауту cwnd сбрасывается в 1 MSS.
-//    ssthresh и линейный рост (Congestion Avoidance) не реализуются.
-// 4. Поля SN и AN — по одному байту. Чтобы различать «будущий» и «старый»
-//    сегмент по знаковой разнице номеров, суммарное окно должно быть меньше
-//    половины пространства номеров (128 байт): TCP_MAX_SEGMENT_DATA = 63,
-//    TCP_MAX_INFLIGHT = 2, итого 126 байт. Тогда будущий сегмент смещён
-//    максимум на +63, старый дубликат — максимум на -126.
-// 5. Данные передаются в пределах окна Slow Start; ssthresh и линейный рост
+// 3. Дополнение варианта 3: Slow Start. Данные передаются по одному сегменту
+//    («маятником»), поэтому Slow Start меняет размер полезной нагрузки сегмента:
+//    IW = 16 Б -> 32 -> 64 -> 127 Б (удвоение на каждом новом ACK),
+//    по тайм-ауту RTO размер сбрасывается к 16 Б. ssthresh и линейный рост
 //    (Congestion Avoidance) не реализуются.
+// 4. Поля SN и AN — по одному байту. Максимальный размер данных сегмента 127 Б
+//    (половина пространства номеров); при одном сегменте в полёте это
+//    обеспечивает корректную знаковую разницу SN/AN.
+// 5. Перестановка (20%): в ветке Swap отправляются следующий сегмент B,
+//    затем текущий A, без повторного розыгрыша потерь.
+//    Итоговые вероятности: 30% потеря, 20% перестановка, 50% норма.
 // ============================================================================
 constexpr int    TCP_LOSS_PROBABILITY = 30;         // Потеря сегмента: 30%
 constexpr int    TCP_SWAP_PROBABILITY = 20;         // Перепутывание: 20%
 constexpr DWORD  TCP_RTO_MS = 2500;                 // RTO: 2.5 с (кадр на 9600 бод ~0.34 с)
-constexpr int    TCP_INITIAL_CWND = 1;              // Начальное окно Slow Start (1 MSS)
-constexpr size_t TCP_MAX_SEGMENT_DATA = 63;         // Максимум данных в сегменте, байт
-constexpr size_t TCP_MAX_INFLIGHT = 2;              // Максимум неподтверждённых сегментов
-constexpr long long TCP_CWND_GUARD = (1LL << 20);   // Защита cwnd от переполнения
-constexpr DWORD  TCP_TIME_WAIT_MS = 1000;           // Длительность TIME_WAIT (мс)
+constexpr int    TCP_INITIAL_CWND = 16;             // Начальный размер сегмента IW, байт
+constexpr size_t TCP_MAX_SEGMENT_DATA = 127;        // Максимум данных в сегменте, байт
+constexpr DWORD  TCP_TIME_WAIT_MS = 5000;           // TIME_WAIT = 2 * RTO
 constexpr size_t TCP_FIELDS_MIN_BODY = 2 + DATA_BYTES_LEN + FCS_BYTES_LEN + 3; // 286 байт
 
 // Смещения полей TCP в reserved[]: SN, AN, флаги.
@@ -264,8 +263,8 @@ uint8_t  g_tcpRcvNxt = 0;       // Следующий ожидаемый ном�
 uint64_t g_tcpSndUnaOff = 0;    // Абсолютное смещение неподтверждённых данных
 uint64_t g_tcpSndNxtOff = 0;    // Абсолютное смещение следующих данных
 
-// Slow Start: cwnd в сегментах.
-long long g_tcpCwnd = TCP_INITIAL_CWND;
+// Slow Start: размер полезной нагрузки сегмента (cwnd) в байтах.
+int g_tcpCwnd = TCP_INITIAL_CWND;
 
 // Неподтверждённые сегменты.
 vector<TcpOutstanding> g_tcpOutstanding;
@@ -554,6 +553,12 @@ int TcpRandomPercent() {
     return dist(rng);
 }
 
+// Проверка истечения интервала с учётом возможного lastTick > now
+// (например, lastTick установлен уже после снятия now в начале TcpProcess).
+bool TcpElapsed(DWORD now, DWORD since, DWORD interval) {
+    return (int32_t)(now - since) >= (int32_t)interval;
+}
+
 // Номер последовательности TCP для абсолютного смещения байта сообщения.
 // SYN занимает один номер, поэтому данные начинаются с ISS + 1.
 uint8_t TcpSeqForOffset(uint64_t offset) {
@@ -607,10 +612,13 @@ void TcpResetProtocol(bool toListen) {
     }
 }
 
-// Размер данных сегмента ограничен TCP_MAX_SEGMENT_DATA = 63 байтами:
-// при однобайтовых SN/AN окно 2×63 = 126 байт меньше половины пространства номеров.
+// Размер полезной нагрузки очередного сегмента определяется Slow Start (cwnd)
+// и ограничен TCP_MAX_SEGMENT_DATA = 127 байт (однобайтовые SN/AN).
 size_t TcpChooseSegmentLen(size_t remaining) {
-    return min(remaining, TCP_MAX_SEGMENT_DATA);
+    size_t limit = (size_t)g_tcpCwnd;
+    if (limit < 1) limit = 1;
+    if (limit > TCP_MAX_SEGMENT_DATA) limit = TCP_MAX_SEGMENT_DATA;
+    return min(remaining, limit);
 }
 
 // Формирование кадра TCP. Поля SN, AN и флаги размещаются в зарезервированных
@@ -723,16 +731,22 @@ SpdAction EmulateSpdNondeterminism(bool allowSwap = true) {
 }
 
 // Отправка управляющего сегмента (SYN, SYN+ACK, ACK, FIN).
-void TcpSendControl(uint8_t flags, uint8_t sn, uint8_t an, bool track) {
+void TcpSendControl(uint8_t flags, uint8_t sn, uint8_t an, bool track,
+    bool bypassEmulation = false) {
     uint16_t len = 0;
     PreparedFrame pf = BuildTcpFrame(sn, an, flags, NULL, 0, len);
 
-    SpdAction action = EmulateSpdNondeterminism(false);
-    if (action != SpdAction::Lose) {
+    if (bypassEmulation) {
         SendTcpPreparedFrame(pf, sn, an, flags, len);
     }
     else {
-        g_tcpLossCount++;
+        SpdAction action = EmulateSpdNondeterminism(false);
+        if (action != SpdAction::Lose) {
+            SendTcpPreparedFrame(pf, sn, an, flags, len);
+        }
+        else {
+            g_tcpLossCount++;
+        }
     }
 
     if (track) {
@@ -744,10 +758,11 @@ void TcpSendControl(uint8_t flags, uint8_t sn, uint8_t an, bool track) {
     }
 }
 
-void TcpSendFin() {
+void TcpSendFin(bool bypassEmulation = false) {
     g_tcpFinSeq = TcpSeqForOffset(g_tcpSndNxtOff);
     g_tcpFinSent = true;
-    TcpSendControl(TCP_FLAG_FIN | TCP_FLAG_ACK, g_tcpFinSeq, g_tcpRcvNxt, true);
+    TcpSendControl(TCP_FLAG_FIN | TCP_FLAG_ACK, g_tcpFinSeq, g_tcpRcvNxt, true,
+        bypassEmulation);
 }
 
 void TcpAddOutstanding(uint64_t offset, uint16_t len, uint8_t seqEnd, bool sent) {
@@ -804,8 +819,8 @@ bool TcpAckData(uint8_t an) {
         item.lastTick = now;
     }
 
-    // Slow Start: cwnd удваивается на каждом новом ACK.
-    g_tcpCwnd = min(g_tcpCwnd * 2, TCP_CWND_GUARD);
+    // Slow Start: размер сегмента удваивается на каждом новом ACK (до 127 Б).
+    g_tcpCwnd = min(g_tcpCwnd * 2, (int)TCP_MAX_SEGMENT_DATA);
     return true;
 }
 
@@ -998,8 +1013,6 @@ void TcpHandleFin(const TcpRxFrame& f) {
 void TcpProcess() {
     if (!g_bTcpEnabled.load() || hSerial == INVALID_HANDLE_VALUE) return;
 
-    DWORD now = GetTickCount();
-
     // 1. Приём и обработка разобранных кадров.
     vector<TcpRxFrame> incoming;
     {
@@ -1014,16 +1027,21 @@ void TcpProcess() {
         if ((frame.flags & TCP_FLAG_FIN) != 0) TcpHandleFin(frame);
     }
 
+    // Время снимаем заново после обработки входящих кадров: обработчики
+    // могли обновить lastTick (TcpAckData, TcpSendControl) уже после старта.
+    DWORD now = GetTickCount();
+
     // 2. Завершение TIME_WAIT.
     if (g_tcpState == TcpState::TIME_WAIT &&
-        now - g_tcpTimeWaitTick >= TCP_TIME_WAIT_MS) {
+        TcpElapsed(now, g_tcpTimeWaitTick, TCP_TIME_WAIT_MS)) {
         g_tcpState = TcpState::CLOSED;
         g_tcpFinSent = false;
         g_tcpCwnd = TCP_INITIAL_CWND;
     }
 
     // 3. Повтор управляющего сегмента (SYN, SYN+ACK, FIN).
-    if (g_tcpCtrl.active && now - g_tcpCtrl.lastTick >= TCP_RTO_MS) {
+    now = GetTickCount();
+    if (g_tcpCtrl.active && TcpElapsed(now, g_tcpCtrl.lastTick, TCP_RTO_MS)) {
         g_tcpCtrl.lastTick = now;
         g_tcpRetransmitCount++;
 
@@ -1043,10 +1061,11 @@ void TcpProcess() {
     }
 
     // 4. Повторная передача данных по таймеру RTO.
+    now = GetTickCount();
     if (!g_tcpOutstanding.empty()) {
         TcpOutstanding& first = g_tcpOutstanding.front();
-        if (now - first.lastTick >= TCP_RTO_MS) {
-            // Slow Start: по тайм-ауту cwnd сбрасывается в 1 MSS.
+        if (TcpElapsed(now, first.lastTick, TCP_RTO_MS)) {
+            // Slow Start: по тайм-ауту размер сегмента сбрасывается к IW = 16 Б.
             g_tcpCwnd = TCP_INITIAL_CWND;
 
             uint64_t index64 = first.offset - g_tcpSndUnaOff;
@@ -1077,22 +1096,25 @@ void TcpProcess() {
         }
     }
 
-    // 5. Отправка новых данных в пределах окна Slow Start.
-    long long effWindow = min(g_tcpCwnd, (long long)TCP_MAX_INFLIGHT);
-    if (effWindow < 1) effWindow = 1;
+    // 5. Отправка одного нового сегмента (данные передаются «маятником»).
+    // Slow Start задаёт размер полезной нагрузки сегмента (cwnd, байт):
+    // 16 -> 32 -> 64 -> 127. Обычная отправка — строго один сегмент;
+    // только событие Swap отправляет пару B, затем A без доп. розыгрыша потерь.
+    size_t sentUnacked = (size_t)(g_tcpSndNxtOff - g_tcpSndUnaOff);
+    size_t unsent = g_tcpTxBuffer.size() > sentUnacked
+        ? g_tcpTxBuffer.size() - sentUnacked : 0;
     bool canSend = g_tcpFlushNow ||
-        g_tcpTxBuffer.size() >= TCP_MAX_SEGMENT_DATA ||
         g_tcpCloseRequested ||
-        GetTickCount() - g_tcpLastInputTick >= 400;
+        unsent >= (size_t)g_tcpCwnd ||
+        TcpElapsed(GetTickCount(), g_tcpLastInputTick, 400);
 
-    while ((g_tcpState == TcpState::ESTABLISHED ||
+    if ((g_tcpState == TcpState::ESTABLISHED ||
             g_tcpState == TcpState::CLOSE_WAIT) &&
-        g_tcpOutstanding.size() < (size_t)effWindow &&
-        g_tcpSndNxtOff < g_tcpSndUnaOff + g_tcpTxBuffer.size() &&
-        canSend) {
+        g_tcpOutstanding.empty() &&
+        unsent > 0 && canSend) {
 
         size_t index = (size_t)(g_tcpSndNxtOff - g_tcpSndUnaOff);
-        size_t len = TcpChooseSegmentLen(g_tcpTxBuffer.size() - index);
+        size_t len = TcpChooseSegmentLen(unsent);
         uint64_t offset = g_tcpSndNxtOff;
         uint8_t sn = TcpSeqForOffset(offset);
         uint8_t an = g_tcpRcvNxt;
@@ -1108,14 +1130,11 @@ void TcpProcess() {
                 TcpSeqForOffset(offset + len), false);
             g_tcpSndNxtOff += len;
             g_tcpLossCount++;
-            continue;
         }
-
-        if (action == SpdAction::Swap &&
-            offset + len < g_tcpSndUnaOff + g_tcpTxBuffer.size() &&
-            g_tcpOutstanding.size() + 2 <= (size_t)effWindow) {
-            // Перепутывание двух сегментов: сначала уходит следующий сегмент B,
-            // затем текущий A. Оба сегмента проходят эмуляцию потерь.
+        else if (action == SpdAction::Swap &&
+            offset + len < g_tcpSndUnaOff + g_tcpTxBuffer.size()) {
+            // Перепутывание двух сегментов: сначала B, затем A.
+            // Дополнительный розыгрыш потерь для B и A не выполняется.
             size_t index2 = index + len;
             size_t len2 = TcpChooseSegmentLen(g_tcpTxBuffer.size() - index2);
             uint16_t actualLen2 = 0;
@@ -1123,37 +1142,23 @@ void TcpProcess() {
             PreparedFrame pf2 = BuildTcpFrame(sn2, an, TCP_FLAG_ACK,
                 &g_tcpTxBuffer[index2], len2, actualLen2);
 
-            SpdAction actB = EmulateSpdNondeterminism(false);
-            bool sentB = false;
-            if (actB == SpdAction::Lose) {
-                g_tcpLossCount++;
-            }
-            else {
-                sentB = SendTcpPreparedFrame(pf2, sn2, an, TCP_FLAG_ACK, actualLen2);
-            }
+            SendTcpPreparedFrame(pf2, sn2, an, TCP_FLAG_ACK, actualLen2);
             TcpAddOutstanding(offset + len, (uint16_t)len2,
-                TcpSeqForOffset(offset + len + len2), sentB);
+                TcpSeqForOffset(offset + len + len2), true);
 
-            SpdAction actA = EmulateSpdNondeterminism(false);
-            bool sentA = false;
-            if (actA == SpdAction::Lose) {
-                g_tcpLossCount++;
-            }
-            else {
-                sentA = SendTcpPreparedFrame(pf, sn, an, TCP_FLAG_ACK, actualLen);
-            }
+            SendTcpPreparedFrame(pf, sn, an, TCP_FLAG_ACK, actualLen);
             TcpAddOutstanding(offset, (uint16_t)len,
-                TcpSeqForOffset(offset + len), sentA);
+                TcpSeqForOffset(offset + len), true);
 
             g_tcpSndNxtOff += len + len2;
             g_tcpSwapCount++;
-            continue;
         }
-
-        bool sent = SendTcpPreparedFrame(pf, sn, an, TCP_FLAG_ACK, actualLen);
-        TcpAddOutstanding(offset, (uint16_t)len,
-            TcpSeqForOffset(offset + len), sent);
-        g_tcpSndNxtOff += len;
+        else {
+            bool sent = SendTcpPreparedFrame(pf, sn, an, TCP_FLAG_ACK, actualLen);
+            TcpAddOutstanding(offset, (uint16_t)len,
+                TcpSeqForOffset(offset + len), sent);
+            g_tcpSndNxtOff += len;
+        }
     }
 
     if (g_tcpSndNxtOff >= g_tcpSndUnaOff + g_tcpTxBuffer.size()) {
@@ -2086,7 +2091,7 @@ LRESULT CALLBACK WndProcMain(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 // При отключении TCP активное соединение закрывается через FIN.
                 if (g_tcpState == TcpState::ESTABLISHED ||
                     g_tcpState == TcpState::CLOSE_WAIT) {
-                    TcpSendFin();
+                    TcpSendFin(true); // без эмуляции потерь: ретрансмит уже отключается
                 }
                 TcpResetProtocol(false);
                 g_tcpTxBuffer.clear();
@@ -2123,7 +2128,7 @@ LRESULT CALLBACK WndProcMain(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (hSerial != INVALID_HANDLE_VALUE) {
                 if (g_bTcpEnabled.load()) {
                     statusText = L"TCP: " + wstring(TcpStateName(g_tcpState))
-                        + L" | cwnd=" + to_wstring(g_tcpCwnd)
+                        + L" | cwnd=" + to_wstring(g_tcpCwnd) + L" Б"
                         + L" | Передано: " + to_wstring(g_txCount.load());
                 }
                 else {
