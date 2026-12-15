@@ -44,7 +44,6 @@ using namespace std;
 #define IDC_BTN_CONNECT      111
 #define IDC_BTN_DISCONNECT   112
 #define IDC_RICH_TCP         113
-#define IDC_STATIC_TCP_HINT  114
 
 #define IDT_STATUS_TIMER     201
 #define IDT_TCP_TIMER        202
@@ -187,7 +186,6 @@ struct TcpOutstanding {
     uint64_t offset = 0;   // Абсолютное смещение первого байта в буфере передачи
     uint16_t len = 0;      // Длина полезных данных
     uint8_t  seqEnd = 0;   // Номер следующего ожидаемого байта (SN + len)
-    bool     sent = false; // Был ли сегмент физически передан
     DWORD    lastTick = 0; // Время последней передачи/попытки
 };
 
@@ -217,7 +215,6 @@ HWND hCheckTcp = NULL;
 HWND hCheckSpd = NULL;
 HWND hBtnConnect = NULL;
 HWND hBtnDisconnect = NULL;
-HWND hStaticTcpHint = NULL;
 HWND hRichTcp = NULL;
 HWND hStaticHint = NULL;
 HWND hStaticStatus = NULL;
@@ -245,9 +242,6 @@ atomic<unsigned long long> g_burstCount(0);
 // --- Состояние TCP (ЛР №6) ------------------------------------------------
 atomic<bool> g_bTcpEnabled(true);
 atomic<bool> g_bSpdEmulation(true);
-atomic<unsigned long long> g_tcpLossCount(0);
-atomic<unsigned long long> g_tcpSwapCount(0);
-atomic<unsigned long long> g_tcpRetransmitCount(0);
 
 // Буфер передачи для нужд TCP: байты, начиная с snd_una (до формирования кадров).
 vector<uint8_t> g_tcpTxBuffer;
@@ -743,9 +737,6 @@ void TcpSendControl(uint8_t flags, uint8_t sn, uint8_t an, bool track,
         if (action != SpdAction::Lose) {
             SendTcpPreparedFrame(pf, sn, an, flags, len);
         }
-        else {
-            g_tcpLossCount++;
-        }
     }
 
     if (track) {
@@ -764,12 +755,11 @@ void TcpSendFin(bool bypassEmulation = false) {
         bypassEmulation);
 }
 
-void TcpAddOutstanding(uint64_t offset, uint16_t len, uint8_t seqEnd, bool sent) {
+void TcpAddOutstanding(uint64_t offset, uint16_t len, uint8_t seqEnd) {
     TcpOutstanding item;
     item.offset = offset;
     item.len = len;
     item.seqEnd = seqEnd;
-    item.sent = sent;
     item.lastTick = GetTickCount();
     g_tcpOutstanding.push_back(item);
 
@@ -1045,7 +1035,6 @@ void TcpProcess() {
     now = GetTickCount();
     if (g_tcpCtrl.active && TcpElapsed(now, g_tcpCtrl.lastTick, TCP_RTO_MS)) {
         g_tcpCtrl.lastTick = now;
-        g_tcpRetransmitCount++;
 
         uint8_t ctrlAn = g_tcpCtrl.an;
         if ((g_tcpCtrl.flags & TCP_FLAG_FIN) != 0) ctrlAn = g_tcpRcvNxt;
@@ -1053,10 +1042,7 @@ void TcpProcess() {
         PreparedFrame pf = BuildTcpFrame(g_tcpCtrl.sn, ctrlAn,
             g_tcpCtrl.flags, NULL, 0, len);
         SpdAction action = EmulateSpdNondeterminism(false);
-        if (action == SpdAction::Lose) {
-            g_tcpLossCount++;
-        }
-        else {
+        if (action != SpdAction::Lose) {
             SendTcpPreparedFrame(pf, g_tcpCtrl.sn, ctrlAn,
                 g_tcpCtrl.flags, len);
         }
@@ -1081,16 +1067,11 @@ void TcpProcess() {
                     TCP_FLAG_ACK, &g_tcpTxBuffer[index], len, actualLen);
 
                 SpdAction action = EmulateSpdNondeterminism(false);
-                if (action == SpdAction::Lose) {
-                    g_tcpLossCount++;
-                }
-                else {
+                if (action != SpdAction::Lose) {
                     SendTcpPreparedFrame(pf, sn, g_tcpRcvNxt, TCP_FLAG_ACK, actualLen);
                 }
 
                 first.lastTick = now;
-                first.sent = true;
-                g_tcpRetransmitCount++;
             }
             else {
                 g_tcpOutstanding.erase(g_tcpOutstanding.begin());
@@ -1128,9 +1109,8 @@ void TcpProcess() {
 
         if (action == SpdAction::Lose) {
             TcpAddOutstanding(offset, (uint16_t)len,
-                TcpSeqForOffset(offset + len), false);
+                TcpSeqForOffset(offset + len));
             g_tcpSndNxtOff += len;
-            g_tcpLossCount++;
             g_tcpTailMode = true;
         }
         else if (action == SpdAction::Swap &&
@@ -1146,20 +1126,19 @@ void TcpProcess() {
 
             SendTcpPreparedFrame(pf2, sn2, an, TCP_FLAG_ACK, actualLen2);
             TcpAddOutstanding(offset + len, (uint16_t)len2,
-                TcpSeqForOffset(offset + len + len2), true);
+                TcpSeqForOffset(offset + len + len2));
 
             SendTcpPreparedFrame(pf, sn, an, TCP_FLAG_ACK, actualLen);
             TcpAddOutstanding(offset, (uint16_t)len,
-                TcpSeqForOffset(offset + len), true);
+                TcpSeqForOffset(offset + len));
 
             g_tcpSndNxtOff += len + len2;
-            g_tcpSwapCount++;
             g_tcpTailMode = true;
         }
         else {
-            bool sent = SendTcpPreparedFrame(pf, sn, an, TCP_FLAG_ACK, actualLen);
+            SendTcpPreparedFrame(pf, sn, an, TCP_FLAG_ACK, actualLen);
             TcpAddOutstanding(offset, (uint16_t)len,
-                TcpSeqForOffset(offset + len), sent);
+                TcpSeqForOffset(offset + len));
             g_tcpSndNxtOff += len;
             g_tcpTailMode = true;
         }
@@ -1172,6 +1151,7 @@ void TcpProcess() {
         g_tcpOutstanding.empty() &&
         g_tcpSndNxtOff >= g_tcpSndUnaOff + g_tcpTxBuffer.size()) {
         TcpSendFin();
+        g_tcpCloseRequested = false;
         g_tcpState = (g_tcpState == TcpState::CLOSE_WAIT)
             ? TcpState::LAST_ACK : TcpState::FIN_WAIT_1;
     }
@@ -1214,11 +1194,11 @@ void UpdateTcpControlState() {
     bool tcp = g_bTcpEnabled.load();
 
     EnableWindow(hCheckTcp, TRUE);
+    EnableWindow(hBtnConnect, tcp ? TRUE : FALSE);
+    EnableWindow(hBtnDisconnect, tcp ? TRUE : FALSE);
     EnableWindow(hCheckSpd, tcp ? TRUE : FALSE);
     EnableWindow(hCheckError, tcp ? FALSE : TRUE);
     EnableWindow(hCheckCsma, tcp ? FALSE : TRUE);
-    EnableWindow(hBtnConnect, tcp ? TRUE : FALSE);
-    EnableWindow(hBtnDisconnect, tcp ? TRUE : FALSE);
 
     if (tcp) {
         SendMessageW(hCheckSpd, BM_SETCHECK, BST_CHECKED, 0);
@@ -1943,18 +1923,13 @@ LRESULT CALLBACK WndProcMain(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             0, 0, 0, 0, hWnd, NULL, NULL, NULL);
         SendMessageW(hStaticHint, WM_SETFONT, (WPARAM)hFont, TRUE);
 
-        hGroupStatus = CreateWindowW(L"BUTTON", L"2. Окно состояния (TCP-соединение и структура кадра)",
+        hGroupStatus = CreateWindowW(L"BUTTON", L"2. Окно состояния (Кадры, коллизии и статистика)",
             WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 0, 0, 0, 0, hWnd, NULL, NULL, NULL);
         SendMessageW(hGroupStatus, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         hStaticStatus = CreateWindowW(L"STATIC", L"Статус: Выберите COM-порт в окне управления...",
             WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hWnd, (HMENU)IDC_STATIC_STATUS, NULL, NULL);
         SendMessageW(hStaticStatus, WM_SETFONT, (WPARAM)hFont, TRUE);
-
-        hStaticTcpHint = CreateWindowW(L"STATIC",
-            L"Поля TCP-сегментов: SN, AN, SYN, ACK, FIN (hex; сегменты разделены пробелами)",
-            WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hWnd, (HMENU)IDC_STATIC_TCP_HINT, NULL, NULL);
-        SendMessageW(hStaticTcpHint, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         hRichTcp = CreateWindowExW(WS_EX_CLIENTEDGE, L"RichEdit20W", L"",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
@@ -2016,14 +1991,13 @@ LRESULT CALLBACK WndProcMain(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             MoveWindow(hCheckSpd, margin + 12, margin + 69, colW - 24, 18, TRUE);
             MoveWindow(hCheckError, margin + 12, margin + 88, colW - 24, 18, TRUE);
             MoveWindow(hCheckCsma, margin + 12, margin + 107, colW - 24, 18, TRUE);
-            MoveWindow(hBtnConnect, margin + 12, margin + 128, 150, 22, TRUE);
-            MoveWindow(hBtnDisconnect, margin + 174, margin + 128, 150, 22, TRUE);
-            MoveWindow(hStaticHint, margin + 12, margin + 153, colW - 24, 26, TRUE);
+            MoveWindow(hBtnConnect, margin + 12, margin + 130, 150, 22, TRUE);
+            MoveWindow(hBtnDisconnect, margin + 174, margin + 130, 150, 22, TRUE);
+            MoveWindow(hStaticHint, margin + 12, margin + 155, colW - 24, 20, TRUE);
 
             MoveWindow(hGroupStatus, margin + colW + gap, margin, colW, topH, TRUE);
             MoveWindow(hStaticStatus, margin + colW + gap + 12, margin + 20, colW - 24, 18, TRUE);
-            MoveWindow(hStaticTcpHint, margin + colW + gap + 12, margin + 39, colW - 24, 16, TRUE);
-            MoveWindow(hRichTcp, margin + colW + gap + 10, margin + 56, colW - 20, 44, TRUE);
+            MoveWindow(hRichTcp, margin + colW + gap + 10, margin + 42, colW - 20, 56, TRUE);
             MoveWindow(hRichStatus, margin + colW + gap + 10, margin + 102, colW - 20, topH - 112, TRUE);
 
             MoveWindow(hGroupInput, margin, margin + topH + gap, colW, botH, TRUE);
@@ -2089,11 +2063,11 @@ LRESULT CALLBACK WndProcMain(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 TcpResetProtocol(false);
                 g_tcpTxBuffer.clear();
             }
-            else {
-                TcpResetProtocol(true);
-            }
             g_bTcpEnabled = newTcp;
             UpdateTcpControlState();
+            if (newTcp) {
+                TcpResetProtocol(true);
+            }
             SetFocus(hEditInput);
         }
         else if (wmId == IDC_CHECK_SPD && wmEvent == BN_CLICKED) {
