@@ -2102,7 +2102,6 @@ LRESULT CALLBACK WndProcMain(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (hSerial != INVALID_HANDLE_VALUE) {
                 if (g_bTcpEnabled.load()) {
                     statusText = L"TCP: " + wstring(TcpStateName(g_tcpState))
-                        + L" | cwnd=" + to_wstring(g_tcpCwnd) + L" Б"
                         + L" | Передано: " + to_wstring(g_txCount.load());
                 }
                 else {
