@@ -566,23 +566,6 @@ uint8_t TcpCurrentSendSeq() {
     return TcpSeqForOffset(g_tcpSndNxtOff);
 }
 
-const wchar_t* TcpStateName(TcpState state) {
-    switch (state) {
-    case TcpState::CLOSED:      return L"ЗАКРЫТО";
-    case TcpState::LISTEN:      return L"ОЖИДАНИЕ";
-    case TcpState::SYN_SENT:    return L"SYN ОТПРАВЛЕН";
-    case TcpState::SYN_RCVD:    return L"SYN ПОЛУЧЕН";
-    case TcpState::ESTABLISHED: return L"УСТАНОВЛЕНО";
-    case TcpState::FIN_WAIT_1:  return L"FIN_WAIT_1";
-    case TcpState::FIN_WAIT_2:  return L"FIN_WAIT_2";
-    case TcpState::CLOSING:     return L"CLOSING";
-    case TcpState::TIME_WAIT:   return L"TIME_WAIT";
-    case TcpState::CLOSE_WAIT:  return L"CLOSE_WAIT";
-    case TcpState::LAST_ACK:    return L"LAST_ACK";
-    }
-    return L"НЕИЗВЕСТНО";
-}
-
 // Сброс протокольного состояния. Буфер передачи не очищается: данные,
 // введённые до установления соединения, должны быть отправлены после него.
 // Окно состояния TCP не очищается — в нём сохраняются все переданные сегменты.
@@ -2100,13 +2083,7 @@ LRESULT CALLBACK WndProcMain(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         else if (wParam == IDT_STATUS_TIMER) {
             wstring statusText;
             if (hSerial != INVALID_HANDLE_VALUE) {
-                if (g_bTcpEnabled.load()) {
-                    statusText = L"TCP: " + wstring(TcpStateName(g_tcpState))
-                        + L" | Передано: " + to_wstring(g_txCount.load());
-                }
-                else {
-                    statusText = L"Передано: " + to_wstring(g_txCount.load());
-                }
+                statusText = L"Передано: " + to_wstring(g_txCount.load());
             }
             else {
                 statusText = L"Выберите COM-порт в окне управления.";
