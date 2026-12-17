@@ -1,4 +1,4 @@
-#ifndef NOMINMAX
+﻿#ifndef NOMINMAX
 #define NOMINMAX
 #endif
 
@@ -96,10 +96,13 @@ constexpr int   BURST_LIMIT_FRAMES = 3;
 //    IW = 16 Б -> 32 -> 64 -> 127 Б (удвоение на каждом новом ACK),
 //    по тайм-ауту RTO размер сбрасывается к 16 Б. ssthresh и линейный рост
 //    (Congestion Avoidance) не реализуются.
-// 4. Поля SN и AN — по одному байту. Максимальный размер данных сегмента 127 Б
-//    (половина пространства номеров); при одном сегменте в полёте это
-//    обеспечивает корректную знаковую разницу SN/AN.
-// 5. Перестановка (20%): в ветке Swap отправляются следующий сегмент B,
+// 4. Поля SN и AN — по одному байту (нумерация 0..255, всего 256 значений).
+//    Максимальный размер данных сегмента — 127 Б (половина пространства номеров),
+//    что обеспечивает однозначную знаковую разницу SN/AN.
+// 5. Буферы передачи и приёма ограничены 256 Б. На одно соединение приходится
+//    1 SYN + 254 данных + 1 FIN = 256 уникальных значений нумерации; после
+//    исчерпания нумерации соединение закрывается и пересоздаётся с новым ISN.
+// 6. Перестановка (20%): в ветке Swap отправляются следующий сегмент B,
 //    затем текущий A, без повторного розыгрыша потерь.
 //    Итоговые вероятности: 30% потеря, 20% перестановка, 50% норма.
 // ============================================================================
@@ -108,7 +111,9 @@ constexpr int    TCP_SWAP_PROBABILITY = 20;         // Перепутывани�
 constexpr DWORD  TCP_RTO_MS = 2500;                 // RTO: 2.5 с (кадр на 9600 бод ~0.34 с)
 constexpr int    TCP_INITIAL_CWND = 16;             // Начальный размер сегмента IW, байт
 constexpr size_t TCP_MAX_SEGMENT_DATA = 127;        // Максимум данных в сегменте, байт
-constexpr size_t TCP_MESSAGE_BYTES = 256;           // Размер одного TCP-сообщения, байт
+constexpr size_t TCP_TX_BUFFER_MAX = 256;           // Размер буфера передачи TCP, байт
+constexpr size_t TCP_RX_BUFFER_MAX = 256;           // Размер буфера приёма TCP, байт
+constexpr size_t TCP_MAX_SESSION_DATA = 254;        // Данных на 1 соединение (1 SYN + 254 + 1 FIN = 256)
 constexpr DWORD  TCP_TIME_WAIT_MS = 5000;           // TIME_WAIT = 2 * RTO
 constexpr size_t TCP_FIELDS_MIN_BODY = 2 + DATA_BYTES_LEN + FCS_BYTES_LEN + 3; // 286 байт
 
@@ -273,7 +278,7 @@ bool     g_tcpFinSent = false;
 uint8_t  g_tcpFinSeq = 0;
 DWORD    g_tcpTimeWaitTick = 0;
 bool     g_tcpTailMode = false;  // Начата отправка пачки: досылаем остаток очереди
-bool     g_tcpMessageActive = false; // Идёт отправка сообщения фиксированного размера 256 байт
+bool     g_tcpAutoReconnect = false; // Пересоздать соединение после исчерпания 256-байтной нумерации
 
 bool g_portLocked = false;
 int  g_unsentStartPos = 0;
@@ -295,8 +300,8 @@ void PrintStatusHeaderOnce();
 void AppendStatusText(const wchar_t* text, COLORREF color, bool bold);
 void AppendStatusFormatted(const wchar_t* prefix, const  vector<uint8_t>& frameBody, size_t dataLen, const  vector<bool>& modifiedMask);
 void NonBlockingSleep(DWORD ms);
-void TcpStartConnect();
-void TcpTryReadMessageFromInput();
+void TcpFeedTxBufferFromInput();
+void TcpStartConnect(bool autoReconnect = false);
 
 // ============================================================================
 // ПОМЕХОУСТОЙЧИВЫЙ ЦИКЛИЧЕСКИЙ КОД («КАК НА БУМАГЕ»)
@@ -588,7 +593,7 @@ void TcpResetProtocol(bool toListen) {
     g_tcpFinSeq = 0;
     g_tcpTimeWaitTick = 0;
     g_tcpTailMode = false;
-    g_tcpMessageActive = false;
+    g_tcpAutoReconnect = false;
     {
         lock_guard<mutex> lock(g_tcpRxMutex);
         g_tcpRxQueue.clear();
@@ -807,7 +812,9 @@ bool TcpAckData(uint8_t an) {
 }
 
 void TcpHandleSyn(const TcpRxFrame& f) {
-    if (g_tcpState == TcpState::LISTEN || g_tcpState == TcpState::CLOSED) {
+    if (g_tcpState == TcpState::LISTEN ||
+        g_tcpState == TcpState::CLOSED ||
+        (g_tcpState == TcpState::LAST_ACK && (f.flags & TCP_FLAG_ACK) == 0)) {
         g_tcpRcvNxt = (uint8_t)(f.sn + 1);
         g_tcpIss = TcpRandomByte();
         g_tcpSndUnaOff = 0;
@@ -819,6 +826,7 @@ void TcpHandleSyn(const TcpRxFrame& f) {
         g_tcpCloseRequested = false;
         g_tcpFinSent = false;
         g_tcpTailMode = false;
+        g_tcpAutoReconnect = false;
         g_tcpState = TcpState::SYN_RCVD;
         TcpSendControl(TCP_FLAG_SYN | TCP_FLAG_ACK, g_tcpIss, g_tcpRcvNxt, true);
     }
@@ -943,10 +951,12 @@ void TcpHandleData(const TcpRxFrame& f) {
     }
     else if (distance > 0 && distance < 128) {
         bool exists = false;
+        size_t rxBufferedBytes = 0;
         for (const auto& item : g_tcpRxBuffer) {
-            if (item.first == f.sn) { exists = true; break; }
+            rxBufferedBytes += item.second.size();
+            if (item.first == f.sn) { exists = true; }
         }
-        if (!exists && g_tcpRxBuffer.size() < 8) {
+        if (!exists && rxBufferedBytes + len <= TCP_RX_BUFFER_MAX) {
             vector<uint8_t> part(f.data.begin(), f.data.begin() + len);
             g_tcpRxBuffer.push_back(make_pair(f.sn, part));
         }
@@ -959,17 +969,30 @@ void TcpHandleData(const TcpRxFrame& f) {
 }
 
 void TcpHandleFin(const TcpRxFrame& f) {
-    (void)f;
     if (g_tcpState == TcpState::ESTABLISHED) {
+        if (f.sn != g_tcpRcvNxt) {
+            TcpSendControl(TCP_FLAG_ACK, TcpCurrentSendSeq(), g_tcpRcvNxt, false);
+            return;
+        }
         g_tcpRcvNxt = (uint8_t)(g_tcpRcvNxt + 1);
-        // Подтверждаем FIN и автоматически закрываем свою сторону
-        // после получения сообщения (встречный FIN отправит TcpProcess).
-        TcpSendControl(TCP_FLAG_ACK, TcpCurrentSendSeq(), g_tcpRcvNxt, false);
-        g_tcpState = TcpState::CLOSE_WAIT;
-        g_tcpCloseRequested = true;
+        if (g_tcpTxBuffer.empty() && g_tcpOutstanding.empty()) {
+            // Отправляем один объединённый сегмент FIN+ACK и переходим в LAST_ACK.
+            TcpSendFin();
+            g_tcpState = TcpState::LAST_ACK;
+        }
+        else {
+            // Свои данные ещё не доотправлены: подтверждаем FIN и закрываем после досылки.
+            TcpSendControl(TCP_FLAG_ACK, TcpCurrentSendSeq(), g_tcpRcvNxt, false);
+            g_tcpState = TcpState::CLOSE_WAIT;
+            g_tcpCloseRequested = true;
+        }
     }
     else if (g_tcpState == TcpState::FIN_WAIT_1 ||
         g_tcpState == TcpState::FIN_WAIT_2) {
+        if (f.sn != g_tcpRcvNxt) {
+            TcpSendControl(TCP_FLAG_ACK, TcpCurrentSendSeq(), g_tcpRcvNxt, false);
+            return;
+        }
         g_tcpRcvNxt = (uint8_t)(g_tcpRcvNxt + 1);
         TcpSendControl(TCP_FLAG_ACK, TcpCurrentSendSeq(), g_tcpRcvNxt, false);
         if (g_tcpState == TcpState::FIN_WAIT_1) {
@@ -980,13 +1003,25 @@ void TcpHandleFin(const TcpRxFrame& f) {
             g_tcpTimeWaitTick = GetTickCount();
         }
     }
+    else if (g_tcpState == TcpState::TIME_WAIT) {
+        g_tcpTimeWaitTick = GetTickCount();
+        TcpSendControl(TCP_FLAG_ACK, TcpCurrentSendSeq(), g_tcpRcvNxt, false);
+    }
+    else if (g_tcpState == TcpState::LAST_ACK) {
+        // Повторный FIN от клиента означает, что наш FIN+ACK не дошёл:
+        // переотправляем FIN+ACK с тем же g_tcpFinSeq и перезапускаем RTO.
+        TcpSendControl(TCP_FLAG_FIN | TCP_FLAG_ACK, g_tcpFinSeq, g_tcpRcvNxt, true);
+    }
     else if (g_tcpState == TcpState::CLOSE_WAIT ||
-        g_tcpState == TcpState::LAST_ACK ||
-        g_tcpState == TcpState::TIME_WAIT ||
-        g_tcpState == TcpState::CLOSING ||
-        g_tcpState == TcpState::CLOSED) {
+        g_tcpState == TcpState::CLOSING) {
         // Повторный/запоздалый FIN: только подтверждаем.
         TcpSendControl(TCP_FLAG_ACK, TcpCurrentSendSeq(), g_tcpRcvNxt, false);
+    }
+    else if (g_tcpState == TcpState::CLOSED ||
+        g_tcpState == TcpState::LISTEN ||
+        g_tcpState == TcpState::SYN_SENT) {
+        // Запоздалый повтор FIN от узла в LAST_ACK после нашего выхода в CLOSED.
+        TcpSendControl(TCP_FLAG_ACK, TcpCurrentSendSeq(), (uint8_t)(f.sn + 1), false);
     }
 }
 
@@ -995,6 +1030,9 @@ void TcpHandleFin(const TcpRxFrame& f) {
 // ============================================================================
 void TcpProcess() {
     if (!g_bTcpEnabled.load() || hSerial == INVALID_HANDLE_VALUE) return;
+
+    // Дозаполняем буфер передачи (до 256 Б) из окна ввода по мере освобождения места.
+    TcpFeedTxBufferFromInput();
 
     // 1. Приём и обработка разобранных кадров.
     vector<TcpRxFrame> incoming;
@@ -1014,12 +1052,20 @@ void TcpProcess() {
     // могли обновить lastTick (TcpAckData, TcpSendControl) уже после старта.
     DWORD now = GetTickCount();
 
-    // 2. Завершение TIME_WAIT.
+    // 2. Завершение TIME_WAIT и автопереподключение при наличии оставшихся данных.
     if (g_tcpState == TcpState::TIME_WAIT &&
         TcpElapsed(now, g_tcpTimeWaitTick, TCP_TIME_WAIT_MS)) {
+        bool reconnect = g_tcpAutoReconnect;
         g_tcpState = TcpState::CLOSED;
         g_tcpFinSent = false;
+        g_tcpCloseRequested = false;
+        g_tcpAutoReconnect = false;
         g_tcpCwnd = TCP_INITIAL_CWND;
+        if (reconnect) {
+            TcpFeedTxBufferFromInput();
+            TcpStartConnect(true);
+            return;
+        }
     }
 
     // 3. Повтор управляющего сегмента (SYN, SYN+ACK, FIN).
@@ -1072,22 +1118,27 @@ void TcpProcess() {
 
     // 5. Отправка одного нового сегмента (данные передаются «маятником»).
     // Slow Start задаёт размер полезной нагрузки сегмента (cwnd, байт):
-    // 16 -> 32 -> 64 -> 127. Обычная отправка — строго один сегмент;
-    // только событие Swap отправляет пару B, затем A без доп. розыгрыша потерь.
+    // 16 -> 32 -> 64 -> 127. В пределах одного соединения отправляется не более
+    // TCP_MAX_SESSION_DATA = 254 Б (1 SYN + 254 данных + 1 FIN = 256 значений).
+    // Только событие Swap отправляет пару B, затем A без доп. розыгрыша потерь.
+    size_t sessionBudget = (g_tcpSndNxtOff < TCP_MAX_SESSION_DATA)
+        ? (size_t)(TCP_MAX_SESSION_DATA - g_tcpSndNxtOff) : 0;
     size_t sentUnacked = (size_t)(g_tcpSndNxtOff - g_tcpSndUnaOff);
     size_t unsent = g_tcpTxBuffer.size() > sentUnacked
         ? g_tcpTxBuffer.size() - sentUnacked : 0;
+    size_t allowedUnsent = min(unsent, sessionBudget);
     bool canSend = g_tcpCloseRequested ||
-        unsent >= (size_t)g_tcpCwnd ||
-        (g_tcpTailMode && unsent > 0);
+        allowedUnsent >= (size_t)g_tcpCwnd ||
+        (g_tcpTailMode && allowedUnsent > 0) ||
+        (sessionBudget > 0 && allowedUnsent == sessionBudget);
 
     if ((g_tcpState == TcpState::ESTABLISHED ||
         g_tcpState == TcpState::CLOSE_WAIT) &&
         g_tcpOutstanding.empty() &&
-        unsent > 0 && canSend) {
+        allowedUnsent > 0 && canSend) {
 
         size_t index = (size_t)(g_tcpSndNxtOff - g_tcpSndUnaOff);
-        size_t len = TcpChooseSegmentLen(unsent);
+        size_t len = TcpChooseSegmentLen(allowedUnsent);
         uint64_t offset = g_tcpSndNxtOff;
         uint8_t sn = TcpSeqForOffset(offset);
         uint8_t an = g_tcpRcvNxt;
@@ -1105,11 +1156,13 @@ void TcpProcess() {
             g_tcpTailMode = true;
         }
         else if (action == SpdAction::Swap &&
-            offset + len < g_tcpSndUnaOff + g_tcpTxBuffer.size()) {
-            // Перепутывание двух сегментов: сначала B, затем A.
+            allowedUnsent > len &&
+            len < TCP_MAX_SEGMENT_DATA) {
+            // Перепутывание двух сегментов: сначала B, затем A (len + len2 <= 127).
             // Дополнительный розыгрыш потерь для B и A не выполняется.
             size_t index2 = index + len;
-            size_t len2 = TcpChooseSegmentLen(g_tcpTxBuffer.size() - index2);
+            size_t maxLen2 = min(allowedUnsent - len, TCP_MAX_SEGMENT_DATA - len);
+            size_t len2 = TcpChooseSegmentLen(maxLen2);
             uint16_t actualLen2 = 0;
             uint8_t sn2 = TcpSeqForOffset(offset + len);
             PreparedFrame pf2 = BuildTcpFrame(sn2, an, TCP_FLAG_ACK,
@@ -1135,40 +1188,40 @@ void TcpProcess() {
         }
     }
 
-    // После отправки и подтверждения всех 256 байт сообщения автоматически
-    // инициируем закрытие соединения.
-    if (g_tcpMessageActive &&
-        (g_tcpState == TcpState::ESTABLISHED || g_tcpState == TcpState::CLOSE_WAIT) &&
+    // 5.5. Исчерпана 256-значная нумерация соединения (254 Б данных + SYN + FIN):
+    // автоматически закрываем соединение и после TIME_WAIT открываем новое.
+    if (g_tcpState == TcpState::ESTABLISHED &&
+        !g_tcpCloseRequested && !g_tcpFinSent &&
         g_tcpOutstanding.empty() &&
-        g_tcpTxBuffer.empty()) {
+        g_tcpSndUnaOff >= TCP_MAX_SESSION_DATA) {
         g_tcpCloseRequested = true;
-        g_tcpMessageActive = false;
+        g_tcpAutoReconnect = true;
     }
 
-    // 6. Закрытие соединения: FIN отправляется после того, как все данные
-    // отправлены и подтверждены (автоматически после сообщения или по кнопке).
-    if (g_tcpCloseRequested &&
+    // 6. Закрытие соединения: FIN отправляется после подтверждения данных сессии
+    // (либо при исчерпании 254 байт данных соединения).
+    bool sessionLimitReached = (g_tcpSndUnaOff >= TCP_MAX_SESSION_DATA);
+    bool readyToFin = g_tcpOutstanding.empty() &&
+        (g_tcpTxBuffer.empty() || sessionLimitReached);
+    if (g_tcpCloseRequested && !g_tcpFinSent &&
         (g_tcpState == TcpState::ESTABLISHED || g_tcpState == TcpState::CLOSE_WAIT) &&
-        g_tcpOutstanding.empty() &&
-        g_tcpSndNxtOff >= g_tcpSndUnaOff + g_tcpTxBuffer.size()) {
+        readyToFin) {
         TcpSendFin();
         g_tcpState = (g_tcpState == TcpState::CLOSE_WAIT)
             ? TcpState::LAST_ACK : TcpState::FIN_WAIT_1;
     }
-
-    // 7. Если соединение закрыто (или в TIME_WAIT), а в окне ввода накопилось
-    // следующее сообщение из 256 байт — устанавливаем соединение заново.
-    TcpTryReadMessageFromInput();
 }
 
 // ============================================================================
 // УПРАВЛЕНИЕ TCP-СОЕДИНЕНИЕМ ИЗ ИНТЕРФЕЙСА
 // ============================================================================
-void TcpStartConnect() {
+void TcpStartConnect(bool autoReconnect) {
     if (!g_bTcpEnabled.load()) return;
     if (hSerial == INVALID_HANDLE_VALUE) {
-        MessageBoxW(hWndMain, L"Сначала выберите и откройте COM-порт.",
-            L"TCP", MB_ICONWARNING | MB_OK);
+        if (!autoReconnect) {
+            MessageBoxW(hWndMain, L"Сначала выберите и откройте COM-порт.",
+                L"TCP", MB_ICONWARNING | MB_OK);
+        }
         return;
     }
     if (g_tcpState != TcpState::LISTEN && g_tcpState != TcpState::CLOSED) {
@@ -1176,57 +1229,17 @@ void TcpStartConnect() {
     }
 
     TcpResetProtocol(false);
+    if (autoReconnect && !g_tcpTxBuffer.empty()) {
+        g_tcpTailMode = true;
+    }
     g_tcpState = TcpState::SYN_SENT;
     TcpSendControl(TCP_FLAG_SYN, g_tcpIss, 0, true);
-}
-
-// Извлекает из окна ввода очередное сообщение ровно из 256 байт (остаток
-// остаётся в окне ввода для следующего сообщения) и при необходимости
-// автоматически устанавливает новое TCP-соединение.
-void TcpTryReadMessageFromInput() {
-    if (!g_bTcpEnabled.load()) return;
-    if (hSerial == INVALID_HANDLE_VALUE) return;
-    if (hEditInput == NULL) return;
-    if (g_tcpMessageActive) return;
-    if (!g_tcpTxBuffer.empty() || !g_tcpOutstanding.empty()) return;
-    if (g_tcpState != TcpState::LISTEN &&
-        g_tcpState != TcpState::CLOSED &&
-        g_tcpState != TcpState::TIME_WAIT) return;
-
-    int totalLen = GetWindowTextLengthW(hEditInput);
-    if (totalLen < g_unsentStartPos) {
-        g_unsentStartPos = totalLen;
-        return;
-    }
-    int unsentWLen = totalLen - g_unsentStartPos;
-    if (unsentWLen <= 0) return;
-
-    vector<wchar_t> wbuf(totalLen + 1, 0);
-    GetWindowTextW(hEditInput, wbuf.data(), totalLen + 1);
-
-    const wchar_t* pUnsent = wbuf.data() + g_unsentStartPos;
-    int bLen = WideCharToMultiByte(CP_ACP, 0, pUnsent, unsentWLen, NULL, 0, NULL, NULL);
-    if (bLen < (int)TCP_MESSAGE_BYTES) return;
-
-    string bytes(bLen, 0);
-    WideCharToMultiByte(CP_ACP, 0, pUnsent, unsentWLen, &bytes[0], bLen, NULL, NULL);
-
-    int charsUsed = MultiByteToWideChar(CP_ACP, 0, bytes.c_str(), (int)TCP_MESSAGE_BYTES, NULL, 0);
-    if (charsUsed <= 0) charsUsed = (int)TCP_MESSAGE_BYTES;
-
-    if (g_tcpState == TcpState::TIME_WAIT) {
-        TcpResetProtocol(true);
-    }
-    TcpStartConnect();
-
-    g_tcpTxBuffer.assign(bytes.begin(), bytes.begin() + TCP_MESSAGE_BYTES);
-    g_unsentStartPos += charsUsed;
-    g_tcpMessageActive = true;
 }
 
 void TcpRequestClose() {
     if (!g_bTcpEnabled.load()) return;
 
+    g_tcpAutoReconnect = false;
     if (g_tcpState == TcpState::ESTABLISHED ||
         g_tcpState == TcpState::CLOSE_WAIT) {
         g_tcpCloseRequested = true;
@@ -1775,14 +1788,51 @@ void SendBurstFrames(const vector<string>& chunks) {
     g_bIsSending = false;
 }
 
+void TcpFeedTxBufferFromInput() {
+    if (!g_bTcpEnabled.load() || hSerial == INVALID_HANDLE_VALUE || hEditInput == NULL) return;
+    if (g_tcpTxBuffer.size() >= TCP_TX_BUFFER_MAX) return;
+
+    int totalLen = GetWindowTextLengthW(hEditInput);
+    if (totalLen < g_unsentStartPos) {
+        g_unsentStartPos = totalLen;
+        return;
+    }
+    if (totalLen <= g_unsentStartPos) return;
+
+    vector<wchar_t> wbuf(totalLen + 1, 0);
+    GetWindowTextW(hEditInput, wbuf.data(), totalLen + 1);
+
+    int pos = g_unsentStartPos;
+    while (pos < totalLen && g_tcpTxBuffer.size() < TCP_TX_BUFFER_MAX) {
+        // Сохраняем суррогатную пару целиком, если встретится.
+        int step = 1;
+        if (wbuf[pos] >= 0xD800 && wbuf[pos] <= 0xDBFF && pos + 1 < totalLen) {
+            step = 2;
+        }
+        char chBuf[8] = { 0 };
+        int bLen = WideCharToMultiByte(CP_ACP, 0, &wbuf[pos], step, chBuf, sizeof(chBuf), NULL, NULL);
+        if (bLen <= 0) {
+            pos += step;
+            continue;
+        }
+        if (g_tcpTxBuffer.size() + (size_t)bLen > TCP_TX_BUFFER_MAX) {
+            break;
+        }
+        for (int i = 0; i < bLen; ++i) {
+            g_tcpTxBuffer.push_back((uint8_t)chBuf[i]);
+        }
+        pos += step;
+    }
+    g_unsentStartPos = pos;
+}
+
 void CheckAndAutoSend(HWND hWnd) {
     if (hSerial == INVALID_HANDLE_VALUE) return;
     if (!g_bTcpEnabled.load() && g_bIsSending.load()) return;
 
-    // В режиме TCP сообщение фиксированного размера 256 байт сначала
-    // накапливается в окне ввода, затем копируется в буфер передачи TCP.
+    // В режиме TCP введённые байты сначала попадают в буфер передачи (до 256 Б).
     if (g_bTcpEnabled.load()) {
-        TcpTryReadMessageFromInput();
+        TcpFeedTxBufferFromInput();
         return;
     }
 
@@ -1966,7 +2016,7 @@ LRESULT CALLBACK WndProcMain(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         SendMessageW(hStaticTcpHint, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         hRichTcp = CreateWindowExW(WS_EX_CLIENTEDGE, L"RichEdit20W", L"",
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
             0, 0, 0, 0, hWnd, (HMENU)IDC_RICH_TCP, NULL, NULL);
         SendMessageW(hRichTcp, WM_SETFONT, (WPARAM)hFont, TRUE);
         SendMessageW(hRichTcp, EM_SETBKGNDCOLOR, 0, (LPARAM)RGB(248, 252, 248));
@@ -2090,6 +2140,7 @@ LRESULT CALLBACK WndProcMain(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             LRESULT checked = SendMessageW(hCheckTcp, BM_GETCHECK, 0, 0);
             bool newTcp = (checked == BST_CHECKED);
             if (!newTcp) {
+                g_tcpAutoReconnect = false;
                 // При отключении TCP активное соединение закрывается через FIN.
                 if (g_tcpState == TcpState::ESTABLISHED ||
                     g_tcpState == TcpState::CLOSE_WAIT) {
@@ -2143,29 +2194,10 @@ LRESULT CALLBACK WndProcMain(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         break;
 
     case WM_DESTROY:
-        // При закрытии окна не оставляем TCP-соединение «висящим»:
-        // отправляем FIN без эмуляции потерь, чтобы вторая сторона
-        // перешла в CLOSE_WAIT. Уже отправленный, но не подтверждённый
-        // FIN (FIN_WAIT_1 / LAST_ACK) повторяем.
-        if (g_bTcpEnabled.load()) {
-            if (g_tcpState == TcpState::ESTABLISHED ||
-                g_tcpState == TcpState::CLOSE_WAIT) {
-                TcpSendFin(true);
-                g_tcpState = (g_tcpState == TcpState::CLOSE_WAIT)
-                    ? TcpState::LAST_ACK : TcpState::FIN_WAIT_1;
-                if (hSerial != INVALID_HANDLE_VALUE) {
-                    FlushFileBuffers(hSerial);
-                    Sleep(150);
-                }
-            }
-            else if ((g_tcpState == TcpState::FIN_WAIT_1 ||
-                      g_tcpState == TcpState::LAST_ACK) && g_tcpFinSent) {
-                TcpSendFin(true);
-                if (hSerial != INVALID_HANDLE_VALUE) {
-                    FlushFileBuffers(hSerial);
-                    Sleep(150);
-                }
-            }
+        if (g_bTcpEnabled.load() && hSerial != INVALID_HANDLE_VALUE &&
+            (g_tcpState == TcpState::ESTABLISHED || g_tcpState == TcpState::CLOSE_WAIT)) {
+            TcpSendFin(true);
+            Sleep(100);
         }
         KillTimer(hWnd, IDT_STATUS_TIMER);
         KillTimer(hWnd, IDT_TCP_TIMER);
