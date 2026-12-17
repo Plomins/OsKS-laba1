@@ -108,6 +108,7 @@ constexpr int    TCP_SWAP_PROBABILITY = 20;         // Перепутывани�
 constexpr DWORD  TCP_RTO_MS = 2500;                 // RTO: 2.5 с (кадр на 9600 бод ~0.34 с)
 constexpr int    TCP_INITIAL_CWND = 16;             // Начальный размер сегмента IW, байт
 constexpr size_t TCP_MAX_SEGMENT_DATA = 127;        // Максимум данных в сегменте, байт
+constexpr size_t TCP_MESSAGE_BYTES = 256;           // Размер одного TCP-сообщения, байт
 constexpr DWORD  TCP_TIME_WAIT_MS = 5000;           // TIME_WAIT = 2 * RTO
 constexpr size_t TCP_FIELDS_MIN_BODY = 2 + DATA_BYTES_LEN + FCS_BYTES_LEN + 3; // 286 байт
 
@@ -272,6 +273,7 @@ bool     g_tcpFinSent = false;
 uint8_t  g_tcpFinSeq = 0;
 DWORD    g_tcpTimeWaitTick = 0;
 bool     g_tcpTailMode = false;  // Начата отправка пачки: досылаем остаток очереди
+bool     g_tcpMessageActive = false; // Идёт отправка сообщения фиксированного размера 256 байт
 
 bool g_portLocked = false;
 int  g_unsentStartPos = 0;
@@ -293,6 +295,8 @@ void PrintStatusHeaderOnce();
 void AppendStatusText(const wchar_t* text, COLORREF color, bool bold);
 void AppendStatusFormatted(const wchar_t* prefix, const  vector<uint8_t>& frameBody, size_t dataLen, const  vector<bool>& modifiedMask);
 void NonBlockingSleep(DWORD ms);
+void TcpStartConnect();
+void TcpTryReadMessageFromInput();
 
 // ============================================================================
 // ПОМЕХОУСТОЙЧИВЫЙ ЦИКЛИЧЕСКИЙ КОД («КАК НА БУМАГЕ»)
@@ -584,6 +588,7 @@ void TcpResetProtocol(bool toListen) {
     g_tcpFinSeq = 0;
     g_tcpTimeWaitTick = 0;
     g_tcpTailMode = false;
+    g_tcpMessageActive = false;
     {
         lock_guard<mutex> lock(g_tcpRxMutex);
         g_tcpRxQueue.clear();
@@ -957,10 +962,11 @@ void TcpHandleFin(const TcpRxFrame& f) {
     (void)f;
     if (g_tcpState == TcpState::ESTABLISHED) {
         g_tcpRcvNxt = (uint8_t)(g_tcpRcvNxt + 1);
-        // Подтверждаем FIN и переходим в CLOSE_WAIT.
-        // Встречный FIN отправит приложение при закрытии соединения.
+        // Подтверждаем FIN и автоматически закрываем свою сторону
+        // после получения сообщения (встречный FIN отправит TcpProcess).
         TcpSendControl(TCP_FLAG_ACK, TcpCurrentSendSeq(), g_tcpRcvNxt, false);
         g_tcpState = TcpState::CLOSE_WAIT;
+        g_tcpCloseRequested = true;
     }
     else if (g_tcpState == TcpState::FIN_WAIT_1 ||
         g_tcpState == TcpState::FIN_WAIT_2) {
@@ -1129,8 +1135,18 @@ void TcpProcess() {
         }
     }
 
-    // 6. Закрытие соединения по команде пользователя: FIN отправляется
-    // после того, как все данные отправлены и подтверждены.
+    // После отправки и подтверждения всех 256 байт сообщения автоматически
+    // инициируем закрытие соединения.
+    if (g_tcpMessageActive &&
+        (g_tcpState == TcpState::ESTABLISHED || g_tcpState == TcpState::CLOSE_WAIT) &&
+        g_tcpOutstanding.empty() &&
+        g_tcpTxBuffer.empty()) {
+        g_tcpCloseRequested = true;
+        g_tcpMessageActive = false;
+    }
+
+    // 6. Закрытие соединения: FIN отправляется после того, как все данные
+    // отправлены и подтверждены (автоматически после сообщения или по кнопке).
     if (g_tcpCloseRequested &&
         (g_tcpState == TcpState::ESTABLISHED || g_tcpState == TcpState::CLOSE_WAIT) &&
         g_tcpOutstanding.empty() &&
@@ -1139,6 +1155,10 @@ void TcpProcess() {
         g_tcpState = (g_tcpState == TcpState::CLOSE_WAIT)
             ? TcpState::LAST_ACK : TcpState::FIN_WAIT_1;
     }
+
+    // 7. Если соединение закрыто (или в TIME_WAIT), а в окне ввода накопилось
+    // следующее сообщение из 256 байт — устанавливаем соединение заново.
+    TcpTryReadMessageFromInput();
 }
 
 // ============================================================================
@@ -1158,6 +1178,50 @@ void TcpStartConnect() {
     TcpResetProtocol(false);
     g_tcpState = TcpState::SYN_SENT;
     TcpSendControl(TCP_FLAG_SYN, g_tcpIss, 0, true);
+}
+
+// Извлекает из окна ввода очередное сообщение ровно из 256 байт (остаток
+// остаётся в окне ввода для следующего сообщения) и при необходимости
+// автоматически устанавливает новое TCP-соединение.
+void TcpTryReadMessageFromInput() {
+    if (!g_bTcpEnabled.load()) return;
+    if (hSerial == INVALID_HANDLE_VALUE) return;
+    if (hEditInput == NULL) return;
+    if (g_tcpMessageActive) return;
+    if (!g_tcpTxBuffer.empty() || !g_tcpOutstanding.empty()) return;
+    if (g_tcpState != TcpState::LISTEN &&
+        g_tcpState != TcpState::CLOSED &&
+        g_tcpState != TcpState::TIME_WAIT) return;
+
+    int totalLen = GetWindowTextLengthW(hEditInput);
+    if (totalLen < g_unsentStartPos) {
+        g_unsentStartPos = totalLen;
+        return;
+    }
+    int unsentWLen = totalLen - g_unsentStartPos;
+    if (unsentWLen <= 0) return;
+
+    vector<wchar_t> wbuf(totalLen + 1, 0);
+    GetWindowTextW(hEditInput, wbuf.data(), totalLen + 1);
+
+    const wchar_t* pUnsent = wbuf.data() + g_unsentStartPos;
+    int bLen = WideCharToMultiByte(CP_ACP, 0, pUnsent, unsentWLen, NULL, 0, NULL, NULL);
+    if (bLen < (int)TCP_MESSAGE_BYTES) return;
+
+    string bytes(bLen, 0);
+    WideCharToMultiByte(CP_ACP, 0, pUnsent, unsentWLen, &bytes[0], bLen, NULL, NULL);
+
+    int charsUsed = MultiByteToWideChar(CP_ACP, 0, bytes.c_str(), (int)TCP_MESSAGE_BYTES, NULL, 0);
+    if (charsUsed <= 0) charsUsed = (int)TCP_MESSAGE_BYTES;
+
+    if (g_tcpState == TcpState::TIME_WAIT) {
+        TcpResetProtocol(true);
+    }
+    TcpStartConnect();
+
+    g_tcpTxBuffer.assign(bytes.begin(), bytes.begin() + TCP_MESSAGE_BYTES);
+    g_unsentStartPos += charsUsed;
+    g_tcpMessageActive = true;
 }
 
 void TcpRequestClose() {
@@ -1715,29 +1779,10 @@ void CheckAndAutoSend(HWND hWnd) {
     if (hSerial == INVALID_HANDLE_VALUE) return;
     if (!g_bTcpEnabled.load() && g_bIsSending.load()) return;
 
-    // В режиме TCP введённые байты сначала попадают в буфер передачи TCP.
-    // Буферизация выполняется до формирования кадров.
+    // В режиме TCP сообщение фиксированного размера 256 байт сначала
+    // накапливается в окне ввода, затем копируется в буфер передачи TCP.
     if (g_bTcpEnabled.load()) {
-        int totalLen = GetWindowTextLengthW(hWnd);
-        if (totalLen < g_unsentStartPos) {
-            g_unsentStartPos = totalLen;
-            return;
-        }
-        int unsentWLen = totalLen - g_unsentStartPos;
-        if (unsentWLen <= 0) return;
-
-        vector<wchar_t> wbuf(totalLen + 1, 0);
-        GetWindowTextW(hWnd, wbuf.data(), totalLen + 1);
-
-        const wchar_t* pUnsent = wbuf.data() + g_unsentStartPos;
-        int bLen = WideCharToMultiByte(CP_ACP, 0, pUnsent, unsentWLen, NULL, 0, NULL, NULL);
-        if (bLen <= 0) return;
-
-        string bytes(bLen, 0);
-        WideCharToMultiByte(CP_ACP, 0, pUnsent, unsentWLen, &bytes[0], bLen, NULL, NULL);
-
-        g_tcpTxBuffer.insert(g_tcpTxBuffer.end(), bytes.begin(), bytes.end());
-        g_unsentStartPos = totalLen;
+        TcpTryReadMessageFromInput();
         return;
     }
 
