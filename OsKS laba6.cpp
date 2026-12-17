@@ -656,7 +656,7 @@ void AppendTcpSegmentInfo(uint8_t sn, uint8_t an, uint8_t flags) {
         << L"AN=" << setw(2) << (int)an << L"h,"
         << L"SYN=" << setw(2) << (fSyn ? 1 : 0) << L"h,"
         << L"ACK=" << setw(2) << (fAck ? 1 : 0) << L"h,"
-        << L"FIN=" << setw(2) << (fFin ? 1 : 0) << L"h ";
+        << L"FIN=" << setw(2) << (fFin ? 1 : 0) << L"h \r\n";
 
     int textLen = GetWindowTextLengthW(hRichTcp);
     SendMessageW(hRichTcp, EM_SETSEL, (WPARAM)textLen, (LPARAM)textLen);
@@ -832,11 +832,11 @@ void TcpHandleSyn(const TcpRxFrame& f) {
         }
     }
     else if (g_tcpState == TcpState::ESTABLISHED ||
-             g_tcpState == TcpState::FIN_WAIT_1 ||
-             g_tcpState == TcpState::FIN_WAIT_2 ||
-             g_tcpState == TcpState::CLOSE_WAIT ||
-             g_tcpState == TcpState::LAST_ACK ||
-             g_tcpState == TcpState::TIME_WAIT) {
+        g_tcpState == TcpState::FIN_WAIT_1 ||
+        g_tcpState == TcpState::FIN_WAIT_2 ||
+        g_tcpState == TcpState::CLOSE_WAIT ||
+        g_tcpState == TcpState::LAST_ACK ||
+        g_tcpState == TcpState::TIME_WAIT) {
         TcpSendControl(TCP_FLAG_ACK, TcpCurrentSendSeq(), g_tcpRcvNxt, false);
     }
 }
@@ -963,7 +963,7 @@ void TcpHandleFin(const TcpRxFrame& f) {
         g_tcpState = TcpState::CLOSE_WAIT;
     }
     else if (g_tcpState == TcpState::FIN_WAIT_1 ||
-             g_tcpState == TcpState::FIN_WAIT_2) {
+        g_tcpState == TcpState::FIN_WAIT_2) {
         g_tcpRcvNxt = (uint8_t)(g_tcpRcvNxt + 1);
         TcpSendControl(TCP_FLAG_ACK, TcpCurrentSendSeq(), g_tcpRcvNxt, false);
         if (g_tcpState == TcpState::FIN_WAIT_1) {
@@ -975,10 +975,10 @@ void TcpHandleFin(const TcpRxFrame& f) {
         }
     }
     else if (g_tcpState == TcpState::CLOSE_WAIT ||
-             g_tcpState == TcpState::LAST_ACK ||
-             g_tcpState == TcpState::TIME_WAIT ||
-             g_tcpState == TcpState::CLOSING ||
-             g_tcpState == TcpState::CLOSED) {
+        g_tcpState == TcpState::LAST_ACK ||
+        g_tcpState == TcpState::TIME_WAIT ||
+        g_tcpState == TcpState::CLOSING ||
+        g_tcpState == TcpState::CLOSED) {
         // Повторный/запоздалый FIN: только подтверждаем.
         TcpSendControl(TCP_FLAG_ACK, TcpCurrentSendSeq(), g_tcpRcvNxt, false);
     }
@@ -1076,7 +1076,7 @@ void TcpProcess() {
         (g_tcpTailMode && unsent > 0);
 
     if ((g_tcpState == TcpState::ESTABLISHED ||
-            g_tcpState == TcpState::CLOSE_WAIT) &&
+        g_tcpState == TcpState::CLOSE_WAIT) &&
         g_tcpOutstanding.empty() &&
         unsent > 0 && canSend) {
 
