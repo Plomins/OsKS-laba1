@@ -2098,6 +2098,30 @@ LRESULT CALLBACK WndProcMain(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         break;
 
     case WM_DESTROY:
+        // При закрытии окна не оставляем TCP-соединение «висящим»:
+        // отправляем FIN без эмуляции потерь, чтобы вторая сторона
+        // перешла в CLOSE_WAIT. Уже отправленный, но не подтверждённый
+        // FIN (FIN_WAIT_1 / LAST_ACK) повторяем.
+        if (g_bTcpEnabled.load()) {
+            if (g_tcpState == TcpState::ESTABLISHED ||
+                g_tcpState == TcpState::CLOSE_WAIT) {
+                TcpSendFin(true);
+                g_tcpState = (g_tcpState == TcpState::CLOSE_WAIT)
+                    ? TcpState::LAST_ACK : TcpState::FIN_WAIT_1;
+                if (hSerial != INVALID_HANDLE_VALUE) {
+                    FlushFileBuffers(hSerial);
+                    Sleep(150);
+                }
+            }
+            else if ((g_tcpState == TcpState::FIN_WAIT_1 ||
+                      g_tcpState == TcpState::LAST_ACK) && g_tcpFinSent) {
+                TcpSendFin(true);
+                if (hSerial != INVALID_HANDLE_VALUE) {
+                    FlushFileBuffers(hSerial);
+                    Sleep(150);
+                }
+            }
+        }
         KillTimer(hWnd, IDT_STATUS_TIMER);
         KillTimer(hWnd, IDT_TCP_TIMER);
         CloseSerial();
